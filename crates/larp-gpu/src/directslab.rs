@@ -609,6 +609,15 @@ fn gpu_upload(host: &crate::host::Host) -> bool {
     card_mapped_supported(d3d12, d3d12 || host.verified_cvv_local_vram())
 }
 
+fn create_lock_for(kind: PoolKind) -> &'static Mutex<()> {
+    static UPLOADED: Mutex<()> = Mutex::new(());
+    static TAKEN: Mutex<()> = Mutex::new(());
+    match kind {
+        PoolKind::Uploaded => &UPLOADED,
+        PoolKind::Taken => &TAKEN,
+    }
+}
+
 fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64, first_len: Option<u64>) -> Option<DirectAlloc> {
     let finished = crate::host::finished();
     let mut dropped = Vec::new();
@@ -622,38 +631,49 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64, first_l
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
         None => {
-            let figures = crate::cardmem::figures_readonly(false);
-            let card_budget = figures.map_or(0, |f| f.budget);
-            let over_budget = crate::cardmem::look_state() == crate::cardmem::LookState::PastBudget
-                || figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target());
-            if !may_grow_slab(STATS[3].load(Ordering::Relaxed), STATS[1].load(Ordering::Relaxed), card_budget, over_budget) {
-                return None;
+            // Serialize cold 4 MiB slab creation per pool so concurrent misses
+            // share one newly allocated slab instead of bursting N×4 MiB.
+            let _creating = create_lock_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+            let retry = {
+                let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+                pool.try_take(alloc_len)
+            };
+            if let Some(h) = retry {
+                h
+            } else {
+                let figures = crate::cardmem::figures_readonly(false);
+                let card_budget = figures.map_or(0, |f| f.budget);
+                let over_budget = crate::cardmem::look_state() == crate::cardmem::LookState::PastBudget
+                    || figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target());
+                if !may_grow_slab(STATS[3].load(Ordering::Relaxed), STATS[1].load(Ordering::Relaxed), card_budget, over_budget) {
+                    return None;
+                }
+                // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
+                let (buf, data) = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, SLAB_SIZE, true)?;
+                if data.is_null() {
+                    return None;
+                }
+                crate::host::name(&buf, || match kind {
+                    PoolKind::Uploaded => "direct slab: uploaded buffer objects (4 MiB)".into(),
+                    PoolKind::Taken => "direct slab: taken WC buffers (4 MiB)".into(),
+                });
+                // SAFETY: a live buffer.
+                let base_gpu = unsafe { buf.GetGPUVirtualAddress() };
+                let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+                let slab_id = pool.next_id;
+                pool.next_id += 1;
+                let ret_buf = buf.clone();
+                pool.slabs.insert(
+                    slab_id,
+                    Slab {
+                        backing: MappedSlab { buffer: buf, data, gpu: base_gpu },
+                        ranges: SlabRanges { bump: alloc_len, live: 1, ..SlabRanges::default() },
+                    },
+                );
+                STATS[0].fetch_add(1, Ordering::Relaxed);
+                STATS[1].fetch_add(SLAB_SIZE, Ordering::Relaxed);
+                (slab_id, 0, ret_buf, data, base_gpu, false)
             }
-            // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
-            let (buf, data) = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, SLAB_SIZE, true)?;
-            if data.is_null() {
-                return None;
-            }
-            crate::host::name(&buf, || match kind {
-                PoolKind::Uploaded => "direct slab: uploaded buffer objects (4 MiB)".into(),
-                PoolKind::Taken => "direct slab: taken WC buffers (4 MiB)".into(),
-            });
-            // SAFETY: a live buffer.
-            let base_gpu = unsafe { buf.GetGPUVirtualAddress() };
-            let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
-            let slab_id = pool.next_id;
-            pool.next_id += 1;
-            let ret_buf = buf.clone();
-            pool.slabs.insert(
-                slab_id,
-                Slab {
-                    backing: MappedSlab { buffer: buf, data, gpu: base_gpu },
-                    ranges: SlabRanges { bump: alloc_len, live: 1, ..SlabRanges::default() },
-                },
-            );
-            STATS[0].fetch_add(1, Ordering::Relaxed);
-            STATS[1].fetch_add(SLAB_SIZE, Ordering::Relaxed);
-            (slab_id, 0, ret_buf, data, base_gpu, false)
         }
     };
 

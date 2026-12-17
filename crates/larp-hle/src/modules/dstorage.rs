@@ -1045,7 +1045,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -1550,7 +1550,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
+        // Only guest (`Destination::Title`) file reads need a bounce buffer to
+        // avoid write-watch guard faults during kernel `ReadFile`. Internal
+        // `Destination::Buffer(_)` targets (`mips::Memory`) have no write-watch
+        // guards and can be read directly without an extra allocation + memcpy.
+        let needs_bounce = options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Title));
+        let bytes = if needs_bounce {
             Some(read_file_source(request)?)
         } else { None };
         return stats::timed(Phase::Write, || {
@@ -1563,13 +1568,20 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    let miss = match inflate_cache::lookup(request) {
-        inflate_cache::Lookup::Hit(data) => {
-            write_cached(request, into, &data)?;
-            return Ok(Served::Decoded);
+    // Skip CPU inflate cache for `Destination::Buffer(_)` (streamed mips) since
+    // decoded textures already reside in VRAM (`mips::Store`) and caching them
+    // in CPU RAM duplicates hundreds of MiB.
+    let miss = if matches!(into, Some(Destination::Buffer(_))) {
+        None
+    } else {
+        match inflate_cache::lookup(request) {
+            inflate_cache::Lookup::Hit(data) => {
+                write_cached(request, into, &data)?;
+                return Ok(Served::Decoded);
+            }
+            inflate_cache::Lookup::Miss(miss) => Some(miss),
+            inflate_cache::Lookup::Direct => None,
         }
-        inflate_cache::Lookup::Miss(miss) => Some(miss),
-        inflate_cache::Lookup::Direct => None,
     };
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let wanted = store::wanted(request, file_id(request));

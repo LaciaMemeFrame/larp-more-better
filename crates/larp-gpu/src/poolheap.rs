@@ -157,7 +157,7 @@ struct Replaced {
     /// The view slots that let go of a resource in them, the looks made
     /// for such slots, and when the next is due (`crate::host::now_ms`).
     slots: usize,
-    looks: u64,
+    looks: usize,
     due: u64,
     heap_bytes: u64,
     lifetimes: Vec<HeapLifetime>,
@@ -176,11 +176,10 @@ struct Ended {
 /// quickly instead of overlapping in VRAM for 15+ s, while preserving the same
 /// 45 s total span before giving up.
 const LOOK_DELAYS_MS: &[u64] = &[100, 150, 250, 500, 1_000, 2_000, 3_000, 5_000, 8_000, 10_000, 15_000];
-const LOOKS: u64 = LOOK_DELAYS_MS.len() as u64 + 1;
+const LOOKS: usize = LOOK_DELAYS_MS.len() + 1;
 
-fn look_delay_ms(looks: u64) -> u64 {
-    let idx = looks.saturating_sub(1) as usize;
-    LOOK_DELAYS_MS.get(idx).copied().unwrap_or(15_000)
+fn look_delay_ms(looks: usize) -> u64 {
+    looks.checked_sub(1).and_then(|idx| LOOK_DELAYS_MS.get(idx)).copied().unwrap_or(15_000)
 }
 const CHECK_LINGERING_MS: u64 = 10_000;
 

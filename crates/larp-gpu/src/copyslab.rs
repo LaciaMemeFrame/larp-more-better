@@ -404,7 +404,7 @@ fn worker() {
             if (s.active.load(Relaxed) & (1u32 << i)) != 0 {
                 let stock = {
                     let c = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
-                    (c.free.len() + c.dirty.len()) as u64
+                    u64::try_from(c.free.len().saturating_add(c.dirty.len())).unwrap_or(u64::MAX)
                 };
                 if stock < pieces_per_heap(i) / 4 + 1 {
                     make_heap(s, i);

@@ -225,6 +225,25 @@ pub(crate) fn block() -> u64 {
     CHOSEN.load(Ordering::Relaxed)
 }
 
+const PRESSURE_TRIM_COOLDOWN_MS: u64 = 500;
+static LAST_PRESSURE_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+fn should_trim_for_pressure(now_ms: u64, last_trim_ms: &AtomicU64, alias_draining: bool) -> bool {
+    if alias_draining {
+        return false;
+    }
+    let now = now_ms.max(1);
+    loop {
+        let prev = last_trim_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < PRESSURE_TRIM_COOLDOWN_MS {
+            return false;
+        }
+        if last_trim_ms.compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return true;
+        }
+    }
+}
+
 #[repr(C)]
 struct LarpLedger {
     ctx: *mut c_void,
@@ -900,7 +919,9 @@ pub(crate) fn texture(
     let (mut made, mut texture, mut bytes, mut how, mut saved, mut refused, trim_wanted) =
         place(crate::cardmem::Need::Required);
     if trim_wanted {
-        crate::mips::try_trim_for_pressure();
+        if refused || should_trim_for_pressure(crate::host::now_ms(), &LAST_PRESSURE_TRIM_MS, crate::poolheap::has_replaced()) {
+            crate::mips::try_trim_for_pressure();
+        }
         if refused && how & HOW_REFUSED != 0 {
             (made, texture, bytes, how, saved, refused, _) = place(crate::cardmem::Need::Required);
         }

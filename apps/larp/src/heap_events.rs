@@ -517,6 +517,7 @@ struct Sends {
 }
 
 impl Sends {
+    #[cfg(test)]
     fn new(batch: bool, write: fn(usize, usize, Event), write_all: fn(&[(usize, usize, Event)])) -> Self {
         Sends { batched: batch.then(Vec::new), write, write_all }
     }
@@ -528,6 +529,7 @@ impl Sends {
         }
     }
 
+    #[cfg(test)]
     fn finish(self) {
         if let Some(all) = self.batched
             && !all.is_empty()

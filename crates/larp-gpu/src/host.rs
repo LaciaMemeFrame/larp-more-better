@@ -23952,17 +23952,18 @@ impl Host {
                 return None;
             };
             // On a dedicated-queue swap chain, GRAPHICS must NEVER write the DXGI
-            // back buffer directly: require both the prior-read fence edge and a
-            // live staging surface before recording any work.
+            // back buffer directly: acquire the next double-buffered staging surface
+            // outside the graphics queue lock, then wait only if that slot is still
+            // in flight on PresentQueue (normally 0 wait).
             let staged = if let Some(own) = p.present_queue.as_deref() {
-                if !self.with_queue(crate::queues::GRAPHICS, |g| own.before_copy(g)) {
-                    crate::pacing::unpaced!(warn, "presents: skipping plain present (PresentQueue before_copy wait failed or quarantined)");
-                    return None;
-                }
-                let Some(staging) = own.staging(&self.device, &buffer) else {
-                    crate::pacing::unpaced!(warn, "presents: skipping plain present (staging texture allocation failed on PresentQueue swap chain)");
+                let Some((staging, wait_fence)) = own.next_staging(&self.device, &buffer) else {
+                    crate::pacing::unpaced!(warn, "presents: skipping plain present (staging texture allocation failed or quarantined on PresentQueue swap chain)");
                     return None;
                 };
+                if wait_fence != 0 && !self.with_queue(crate::queues::GRAPHICS, |g| own.wait_staging(g, wait_fence)) {
+                    crate::pacing::unpaced!(warn, "presents: skipping plain present (PresentQueue wait_staging failed or quarantined)");
+                    return None;
+                }
                 Some(staging)
             } else {
                 None

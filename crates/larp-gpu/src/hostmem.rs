@@ -444,7 +444,7 @@ impl MinuteSummary {
         let pager = crate::pager::vram_snapshot();
         let physical = Physical {
             tagged: read_pools(&BACKING),
-            parents: HEAPS.each_ref().map(|bytes| bytes.load(Ordering::Relaxed)),
+            parents: HEAPS.0.each_ref().map(|bytes| bytes.load(Ordering::Relaxed)),
             texture_backing: texheap.backing_bytes,
         };
         let mut used = read_pools(&BYTES);

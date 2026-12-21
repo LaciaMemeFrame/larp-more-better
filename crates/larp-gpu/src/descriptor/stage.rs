@@ -3081,7 +3081,7 @@ pub(crate) fn purge_placed_in(heaps: &[usize]) -> usize {
     for shared in &SHARED {
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(shared) = shared.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let matched: Vec<u64> =
                 shared.iter().filter(|(_, view)| kept_placed_in(view, heaps)).map(|(key, _)| *key).collect();
             gone.extend(matched.iter().filter_map(|key| shared.remove(key)));

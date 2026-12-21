@@ -120,6 +120,11 @@ impl<T> KeptTable<T> {
     }
 
     #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
     fn with_slot<R>(&self, index: usize, f: impl FnOnce(&Option<T>) -> R) -> Option<R> {
         if index >= self.len {
             return None;
@@ -314,7 +319,6 @@ impl ReverseIndex {
     }
 }
 
->>>>>>> a65a511 (perf(cpu): shard descriptor tables, batch wc fences and list detach, pad hot atomics)
 pub(crate) struct HostHeap {
     paging_id: u64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -495,6 +499,11 @@ impl Drop for HostHeap {
         // The title heap has left the registry and retired through the host
         // fence queue. Check heap identity in case its handles were reused.
         crate::rt::drop_heap_shown(self.paging_id);
+        let gpu = self.gpu;
+        let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = ranges.iter().rposition(|&(start, ..)| start == gpu) {
+            ranges.swap_remove(pos);
+        }
     }
 }
 
@@ -1060,16 +1069,6 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
-
-impl Drop for HostHeap {
-    fn drop(&mut self) {
-        let gpu = self.gpu;
-        let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = ranges.iter().rposition(|&(start, ..)| start == gpu) {
-            ranges.swap_remove(pos);
-        }
-    }
-}
 
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
@@ -2658,7 +2657,7 @@ impl HostHeap {
     }
 
     fn keeps_resident(&self, index: u32) -> bool {
-        let kept = self.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let kept = self.kept.with_slot(index as usize, Clone::clone).flatten();
         kept.is_some_and(|kept| crate::residency::settle(&kept, true).is_ok())
     }
 
@@ -7026,12 +7025,12 @@ mod tests {
 
     #[test]
     fn remade_away_clears_the_view_reverse_index() {
-        let index = Mutex::new(crate::host::FastMap::default());
+        let index = ReverseIndex::new();
         let key = (1 << 32) | 12;
         HostHeap::update_reverse_index(&index, 4, 0, key);
-        assert_eq!(index.lock().unwrap()[&12], [(4, key)]);
+        assert_eq!(index.shards[ReverseIndex::shard_of(12)].map.lock().unwrap()[&12], [(4, key)]);
         HostHeap::update_reverse_index(&index, 4, key, REMADE_AWAY);
-        assert!(index.lock().unwrap().is_empty());
+        assert!(index.shards[ReverseIndex::shard_of(12)].map.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -281,6 +281,11 @@ struct SlabPool<B> {
     next_id: u64,
     slabs: BTreeMap<u64, Slab<B>>,
     retired: VecDeque<Retired>,
+    /// Minimum `retired_at` currently present in `retired` (`u64::MAX` when empty).
+    /// Allows `drain_retired` to skip scanning in O(1) while `finished < min_retired_at`
+    /// without missing out-of-order late enqueues (where `Drop` sampled a smaller fence
+    /// value before acquiring the pool lock).
+    min_retired_at: u64,
 }
 
 impl<B> SlabPool<B> {
@@ -289,24 +294,32 @@ impl<B> SlabPool<B> {
             next_id: 1,
             slabs: BTreeMap::new(),
             retired: VecDeque::new(),
+            min_retired_at: u64::MAX,
         }
     }
 
     fn retire(&mut self, item: Retired) {
         let slab = self.slabs.get_mut(&item.slab_id).expect("live direct slab");
         slab.ranges.retire();
+        if item.retired_at < self.min_retired_at {
+            self.min_retired_at = item.retired_at;
+        }
         self.retired.push_back(item);
     }
 
     /// Drains all fence-completed retired slices back into their slabs and
     /// extracts any completely empty slabs to be dropped outside the lock.
     fn drain_retired(&mut self, finished: u64, dropped: &mut Vec<Slab<B>>) {
-        if self.retired.is_empty() {
+        if self.retired.is_empty() || finished < self.min_retired_at {
             return;
         }
+        let mut next_min = u64::MAX;
         for _ in 0..self.retired.len() {
             let item = self.retired.pop_front().expect("queued direct slab slice");
             if !item.ready(finished) {
+                if item.retired_at < next_min {
+                    next_min = item.retired_at;
+                }
                 self.retired.push_back(item);
                 continue;
             }
@@ -319,6 +332,7 @@ impl<B> SlabPool<B> {
                 dropped.push(slab);
             }
         }
+        self.min_retired_at = next_min;
     }
 }
 
@@ -1213,6 +1227,59 @@ mod tests {
         let list = host.new_list().expect("advance retirement fence");
         list.close();
         host.execute(&[&list]);
+    }
+
+    #[test]
+    fn drain_retired_reclaims_out_of_order_late_enqueue_and_skips_while_below_min() {
+        let mut pool: SlabPool<()> = SlabPool::new();
+        let slab_id = 1;
+        // Keep 1 anchor slice live (`offset = 3 * ALIGN`) so the slab stays live
+        // across all 128 rounds, then retire it at the end to verify slab eviction.
+        pool.slabs.insert(
+            slab_id,
+            Slab {
+                backing: (),
+                ranges: SlabRanges { bump: 4 * ALIGN, live: 4, ..SlabRanges::default() },
+            },
+        );
+        let mut dropped = Vec::new();
+
+        // Out-of-order scenario: enqueue(9) -> drain(7) -> late enqueue(7) -> drain(7).
+        // `Drop` samples the fence before locking, so a smaller `retired_at` can arrive
+        // after a drain at the same `finished` value and MUST still be reclaimed.
+        pool.retire(Retired { slab_id, offset: 0, len: ALIGN, retired_at: 9, reusable: true });
+        assert_eq!(pool.min_retired_at, 9);
+        pool.drain_retired(7, &mut dropped);
+        assert_eq!(pool.retired.len(), 1);
+        assert_eq!(pool.min_retired_at, 9);
+
+        pool.retire(Retired { slab_id, offset: ALIGN, len: ALIGN, retired_at: 7, reusable: true });
+        assert_eq!(pool.min_retired_at, 7);
+        pool.drain_retired(7, &mut dropped);
+        assert_eq!(pool.retired.len(), 1, "late enqueue at 7 must be reclaimed at finished=7");
+        assert_eq!(pool.min_retired_at, 9, "survivor minimum must recompute to 9");
+        assert!(pool.slabs[&slab_id].ranges.free.spans.contains_key(&ALIGN));
+
+        // 128 rounds of retire(9) -> drain(8) (fast O(1) skip) -> drain(9) (reclaim).
+        let mut cur_offset = 2 * ALIGN;
+        for _ in 0..128 {
+            pool.retire(Retired { slab_id, offset: cur_offset, len: ALIGN, retired_at: 9, reusable: true });
+            pool.drain_retired(8, &mut dropped);
+            assert_eq!(pool.min_retired_at, 9);
+            pool.drain_retired(9, &mut dropped);
+            assert!(pool.retired.is_empty());
+            assert_eq!(pool.min_retired_at, u64::MAX);
+            // Re-take slice so slab keeps working across rounds.
+            let (taken_at, _) = pool.slabs.get_mut(&slab_id).unwrap().ranges.take(ALIGN).expect("reclaimed slice");
+            cur_offset = taken_at;
+        }
+        // Retire both the loop slice and the anchor slice; final drain empties and drops the slab.
+        pool.retire(Retired { slab_id, offset: cur_offset, len: ALIGN, retired_at: 10, reusable: true });
+        pool.retire(Retired { slab_id, offset: 3 * ALIGN, len: ALIGN, retired_at: 10, reusable: true });
+        pool.drain_retired(10, &mut dropped);
+        assert_eq!(dropped.len(), 1);
+        assert!(pool.retired.is_empty());
+        assert_eq!(pool.min_retired_at, u64::MAX);
     }
 
     #[test]

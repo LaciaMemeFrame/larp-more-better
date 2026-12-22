@@ -10,7 +10,7 @@
 //! through as the title gave them.
 //!
 //! DirectStorage's own opens do not come through here
-//! (`super::open_w_as_given`): its file handles are read at random by its
+//! (`super::open_for_dstorage`): its file handles are read at random by its
 //! workers and keep the flags they were opened with.
 
 use std::sync::OnceLock;

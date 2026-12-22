@@ -266,6 +266,9 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    if AS_GIVEN.get() {
+        return open_w_as_given(path, access, share, security, disposition, flags, template);
+    }
     create_file_w(
         path,
         access,
@@ -275,6 +278,42 @@ pub extern "system" fn CreateFileW(
         flags,
         template,
         opens::buffered(),
+    )
+}
+
+thread_local! {
+    /// Set while this thread is inside [`open_for_dstorage`].
+    static AS_GIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Opens a DirectStorage file for reading through [`CreateFileW`], the
+/// function the title imports: a mod loader that hooks it to put another
+/// archive in a file's place sees this open too, not only the title's own
+/// open of the same archive (#461).
+///
+/// The open itself is [`open_w_as_given`]'s: no flag is added, and the
+/// handle is not entered in [`extents`], which would not see it closed.
+pub(crate) fn open_for_dstorage(path: *const u16) -> Handle {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, OPEN_EXISTING};
+    type Open = extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle;
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AS_GIVEN.set(self.0);
+        }
+    }
+    let _restore = Restore(AS_GIVEN.replace(true));
+    // By its address: a direct call could be inlined here, past the hook.
+    let open = std::hint::black_box(CreateFileW as Open);
+    open(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        std::ptr::null(),
+        OPEN_EXISTING,
+        0,
+        std::ptr::null_mut(),
     )
 }
 
@@ -303,7 +342,7 @@ fn create_file_w(
 
 /// `CreateFileW` with the flags as given, never rewritten: for our own
 /// opens (DirectStorage's), which are not the title's to buffer.
-pub(crate) fn open_w_as_given(
+fn open_w_as_given(
     path: *const u16,
     access: u32,
     share: u32,
@@ -849,6 +888,12 @@ mod extents {
             .unwrap_or_else(|e| e.into_inner())
             .get(&(h as usize))
             .cloned()
+    }
+
+    /// Whether `h` is entered here.
+    #[cfg(test)]
+    pub(super) fn tracked(h: Handle) -> bool {
+        slot(h).is_some()
     }
 
     // Finish any cached operation before closing the last pinned handle
@@ -1587,6 +1632,22 @@ mod extent_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    /// DirectStorage's open is this module's `CreateFileW` for hooks only:
+    /// its handle, which `CloseHandle` here never sees, is not tracked,
+    /// and the title's next open on the thread is again.
+    #[test]
+    fn dstorage_opens_are_not_tracked_and_leave_the_next_open_alone() {
+        let temp = Temp::new(&[7; 64]);
+        let own = super::open_for_dstorage(temp.wide().as_ptr());
+        assert_ne!(own, INVALID_HANDLE_VALUE);
+        assert!(!super::AS_GIVEN.get());
+        assert!(!extents::tracked(own));
+        let titles = temp.reader();
+        assert_eq!(extents::tracked(titles), extents::enabled());
+        close(titles);
+        close(own);
     }
 
     fn cursor(h: HANDLE) -> i64 {

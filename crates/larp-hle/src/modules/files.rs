@@ -1644,7 +1644,7 @@ mod extent_tests {
         assert_ne!(own, INVALID_HANDLE_VALUE);
         assert!(!super::AS_GIVEN.get());
         assert!(!extents::tracked(own));
-        let titles = temp.reader();
+        let titles = temp.open(GENERIC_READ, fs::FILE_SHARE_READ, fs::FILE_ATTRIBUTE_NORMAL);
         assert_eq!(extents::tracked(titles), extents::enabled());
         close(titles);
         close(own);

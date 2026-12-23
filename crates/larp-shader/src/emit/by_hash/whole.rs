@@ -35,11 +35,13 @@
     (0xf0c91b4d2578f5bf, Rule::LanePairs),
     (0xfd46520032208bed, Rule::LanePairs),
     (0x1aa247ed3653b616, Rule::LocalWaves),
+    (0x07c93bfb77fecebb, Rule::WaveWide),
     (0x0903802745985664, Rule::WaveWide),
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
     (0x12b0005a30bc18a9, Rule::WaveWide),
     // The two shadow mask writers read whole-wave tile sums.
     (0x2889c21328c69e58, Rule::WaveWide),
+    (0x4e816e1ef600ddcf, Rule::WaveWide),
     // CS_TransmissionVolumetrics (8x8 one-wave water transmission pass, RC9 waterline fix).
     (0x6871d6e4b3ac9a10, Rule::WaveWide),
     (0x6f225b641c5b0708, Rule::WaveWide),

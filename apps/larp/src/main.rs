@@ -34,6 +34,7 @@ mod settings_schema;
 mod shader;
 mod shader_cert;
 mod bench_route;
+mod dpi;
 mod spawn_spot;
 mod subrender;
 mod thread_policy;
@@ -640,6 +641,10 @@ fn main() -> Result<()> {
             progress_file,
             title_args,
         } => {
+            // First: it has to come before any window, a mod's included.
+            if execute {
+                dpi::declare();
+            }
             let active_cfg = larp_hle::settings::lmb_config::resolve_active_path(config.as_deref());
             larp_gpu::bug_bundle::set_lmb_config_path(active_cfg.clone());
             larp_gpu::bug_bundle::set_runtime_meta_provider(collect_host_runtime_meta);

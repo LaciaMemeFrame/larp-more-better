@@ -43,6 +43,36 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0xBF8E_FFFF, // +0x84 s_sleep 0xffff
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
+// The last two neighbours of a denoiser's blur, and the mean of its nine values. The title adds nine
+// weighted means of 0..1 and stores 63 * sqrt(sum) in six bits without dividing, so a wide
+// penumbra runs into the two class bits above them. The first loop adds what it reads at once and
+// EXEC is saved once, which makes room for the division. The division is PegasusVI's
+// (v2.8.0, GPL-3.0-or-later).
+const DENOISER_MEAN_OF_NINE: &[u32] = &[
+    0xBE84_047E, // s_mov_b64 s[4:5], exec
+    0xBE86_047E, // s_mov_b64 s[6:7], exec
+    0x7E20_0500, // v_readfirstlane_b32 s16, v0
+    0x7DA4_0010, // v_cmpx_eq_u32 exec_lo, s16, v0
+    0xD760_0010, // v_readlane_b32 s16, v5, s16
+    0x0000_2105,
+    0x0614_1410, // v_add_f32 v10, s16, v10
+    0xBE86_3A06, // s_andn2_wrexec_b64 s[6:7], s[6:7]
+    0xBF89_FFF9, // s_cbranch_execnz back to its v_readfirstlane_b32
+    0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+    0x4A0E_1109, // v_add_nc_u32 v7, v9, v8
+    0xBE86_047E, // s_mov_b64 s[6:7], exec
+    0x7E20_0507, // v_readfirstlane_b32 s16, v7
+    0x7DA4_0E10, // v_cmpx_eq_u32 exec_lo, s16, v7
+    0xD760_0010, // v_readlane_b32 s16, v5, s16
+    0x0000_2105,
+    0x7E16_0210, // v_mov_b32 v11, s16
+    0xBE86_3A06, // s_andn2_wrexec_b64 s[6:7], s[6:7]
+    0xBF89_FFF9, // s_cbranch_execnz back to its v_readfirstlane_b32
+    0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+    0x060A_150B, // v_add_f32 v5, v11, v10
+    0x100A_0AFF, // v_mul_f32 v5, 1/9, v5
+    0x3DE3_8E39,
+];
 &[
     // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr f73e22b, via aqu1nex
     // (#533). Full resolution dispatches four groups per tile. Half resolution
@@ -1814,5 +1844,15 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     Code { len: 65216, fnv: 0x4c0445eed7734714, from: 0xd370, to: 0xd37c, every_host: true, words: &[0x7e000f07, 0xd7460000, 0x04010300] },
     Code { len: 14976, fnv: 0xaaea44c8ba0b0c9e, from: 0x4ac, to: 0x4b8, every_host: true, words: &[0x7e220f0f, 0xd7460011, 0x04450311] },
 
+    // CS_DenoiseShadowMaskPoissonDisc (b1eb5db361c10621) and its Packed form (c07823591d4c66c0). A
+    // pixel that finishes early keeps its value in v5, which its neighbours read; the title leaves two
+    // packed halves or an address there, for a group-memory write nothing reads.
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x640, to: 0x64c, every_host: true, words: &[] },
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x688, to: 0x690, every_host: true, words: &[] },
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x23c0, to: 0x241c, every_host: true, words: DENOISER_MEAN_OF_NINE },
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x620, to: 0x62c, every_host: true, words: &[] },
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x650, to: 0x658, every_host: true, words: &[0x7E0A_0307] }, // v_mov_b32 v5, v7
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x668, to: 0x670, every_host: true, words: &[] },
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x2388, to: 0x23e4, every_host: true, words: DENOISER_MEAN_OF_NINE },
 ]
 }

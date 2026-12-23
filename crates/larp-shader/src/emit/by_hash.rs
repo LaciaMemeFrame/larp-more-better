@@ -2515,3 +2515,7 @@ mod shadow_classifier_tests {
 #[cfg(test)]
 #[path = "by_hash/wide_tiles_tests.rs"]
 mod wide_tiles_tests;
+
+#[cfg(test)]
+#[path = "by_hash/lamp_shadow_tests.rs"]
+mod lamp_shadow_tests;

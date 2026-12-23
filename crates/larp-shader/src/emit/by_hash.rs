@@ -647,6 +647,13 @@ const DECAL_FINITE_MATH: &[(u64, u8)] = &[
 
 const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[(0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0])];
 
+/// Group memory set to a value before the program runs, as (dword, value). CS_TraceShadowRays_Checkerboard
+/// (559d9f0184e15fe3) reads two f16 distances left of and above its tile at bytes 2036..2052, which on
+/// the console only its ray walk's stack ever writes; a host ray query leaves them unset. Infinity
+/// is a neighbour too far away to fill from.
+const LDS_PRESET: &[(u64, &[(u32, u32)])] =
+    &[(0x559d_9f01_84e1_5fe3, &[(509, 0x7C00_7C00), (510, 0x7C00_7C00), (511, 0x7C00_7C00), (512, 0x7C00_7C00)])];
+
 /// The shadow-atlas hashes rewritten in IR (`value << 2 | class`).
 pub fn shadow_atlas_layout_hashes() -> &'static [u64] {
     SHADOW_ATLAS_LAYOUT
@@ -695,6 +702,8 @@ pub(super) struct Lowering {
     /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`.
     pub decal_finite_math: u8,
     pub decal_guarded_reciprocals: &'static [usize],
+    /// [`LDS_PRESET`]: (dword, value) of group memory every thread sets before the program runs.
+    pub lds_preset: &'static [(u32, u32)],
 }
 
 /// The lowering details of the program in `c`.
@@ -727,6 +736,7 @@ fn lowering_of(h: u64) -> Lowering {
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
+        lds_preset: LDS_PRESET.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
     }
 }
 
@@ -752,6 +762,7 @@ thread_local! {
             submerged_volume_columns: false,
             decal_finite_math: 0,
             decal_guarded_reciprocals: &[],
+            lds_preset: &[],
         }) };
 }
 
@@ -1039,7 +1050,7 @@ const SCOPED_DOMAIN: &[u8] = b"larp-scoped-v1";
 const OVERRIDE_DOMAIN: &[u8] = b"override-v1";
 /// Sub-tags used inside the tag-4 [`Lowering`] record in [`rules_for_in`].
 #[cfg(test)]
-const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22, 23, 40];
+const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22, 23, 40, 48];
 
 #[cfg(test)]
 const TOP_LEVEL_TAGS: &[u64] = &[
@@ -1217,6 +1228,7 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             submerged_volume_columns,
             decal_finite_math,
             decal_guarded_reciprocals,
+            lds_preset,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1271,6 +1283,13 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             for &at in decal_guarded_reciprocals {
                 f.u64(at as u64);
             }
+        }
+        if !lds_preset.is_empty() {
+            f.u64(48);
+            f.list(lds_preset, |f, &(dword, value)| {
+                f.u32(dword);
+                f.u32(value);
+            });
         }
         any = true;
     }
@@ -2519,3 +2538,7 @@ mod wide_tiles_tests;
 #[cfg(test)]
 #[path = "by_hash/lamp_shadow_tests.rs"]
 mod lamp_shadow_tests;
+
+#[cfg(test)]
+#[path = "by_hash/lds_preset_tests.rs"]
+mod lds_preset_tests;

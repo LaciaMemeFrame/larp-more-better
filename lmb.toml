@@ -1,0 +1,118 @@
+# Default configuration for this fork (LaciaMemeFrame/larp-more-better).
+# Based on the PS5 Pro preset plus personal tuning.
+# Machine-specific [meta] game_dir / shader_hash are intentionally omitted.
+
+[meta]
+cache_epoch = "v080-a"
+console = "series-x"
+last_version = "0.8.1"
+launcher_preset = "ps5_pro"
+launcher_preset_settings = "1f8ad6fc5e69f28a8806a44092f793faaa95f292c89956218e4f4b1a30175dd5"
+profile = "ps5_pro"
+setup_done = true
+
+[display]
+background_fps = 236
+frame_pacing = "manual"
+gamma = 14
+
+[graphics]
+aim_vignette = false
+aniso_16 = true
+depth_of_field = true
+directional_shadow_quality = "high"
+dlss_preset = "default"
+fg_backend = "xess"
+fg_multiplier = "2x"
+hair_tile_shadows = true
+latency_mode = "reflex_boost"
+local_shadow_quality = "medium"
+low_memory = "auto"
+motion_blur = false
+motion_blur_scale = 0.25
+movies = "intro"
+rain_fix = true
+ray_reconstruction = true
+reflection_quality = "high"
+rr_mode = "balanced"
+rr_raw = true
+rr_rt_blend = "off"
+rt_gi_ultra = false
+rt_ultra = "crisp"
+sharpening = 0.3
+soft_shadows = "high"
+stream_budget = 6236
+texture_bias = "0.25"
+texture_detail = "full"
+tree_tessellation = false
+ui_half = "default"
+upscaler = "dlss"
+upscaler_mode = "ultra-quality"
+vignette = false
+volumetrics_quality = "high"
+vram_limit = "off"
+water_disturber_order = true
+water_quality = "high"
+weather_fix = true
+
+[controls]
+bindings_rev = 2
+first_person = false
+invert_y = false
+sensitivity = 1.0
+vehicle_auto_center = "auto"
+wheel_invert = false
+
+[ui]
+panel_corner = "top-right"
+perf_overlay = "medium"
+perf_overlay_style = "modern"
+
+[raw_block]
+alpha_transmission = "ultra"
+async_compute_enabled = false
+bvh_quality = "ultra"
+damage_models_enabled = true
+decal_quality = "ultra"
+decoration_resolution_shift = "0"
+deepsurface_quality = "high"
+directional_screen_space_shadow_quality = "2"
+fur_display_quality = "ultra"
+global_illumination_quality = "high"
+hair_gpu_memory_budget = "ultra"
+hair_simulation_quality = "ultra"
+lighting_quality = "high"
+map_msaa = true
+max_tex_upgrades_per_frame = "20"
+mirror_quality = "high"
+particle_quality = "high"
+ped_max_texture_quality = "ultra"
+ped_prop_max_texture_quality = "ultra"
+pom_quality = "high"
+rt_directional_shadows = "low"
+rt_dynamic_shadows = true
+rt_lod_light_shadows = true
+shadow_alpha_shadow_quality = "high"
+shadow_alpha_tinted_shadows = true
+shadow_grass_shadows = "high"
+shadow_long_shadows = true
+shadow_particle_shadows = true
+subsurface_scatter_quality = "ultra"
+tessellation = "high"
+texture_quality = "ultra"
+texture_streaming_quality = "ultra"
+timecycle_quality = "medium"
+vehicle_hd_count = "8"
+vehicle_max_texture_quality = "ultra"
+volumetrics_lighting_quality = "medium"
+volumetrics_raymarch_resolution_unclamped = true
+vrs_enabled = false
+water_lighting_quality = "high"
+water_simulation_quality = "high"
+water_surface_wave_sim_quality = "high"
+weapon_max_texture_quality = "high"
+
+[overrides]
+LARP_ALIAS_SHARE = "0"
+LARP_STREAM_OUTPUT_DETAIL = "1"
+LARP_VRAM_PRESSURE = "0"

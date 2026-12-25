@@ -159,26 +159,34 @@ pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
     }
 }
 
+#[repr(align(64))]
+struct AlignedPair([AtomicU64; 2]);
+
+impl AlignedPair {
+    const fn new() -> Self {
+        Self([AtomicU64::new(0), AtomicU64::new(0)])
+    }
+}
+
 /// Bytes alive by pool and place: committed resources, heaps used whole,
 /// pieces of `crate::heaps`' heaps (not `crate::texheap`'s, read at
-/// [`now`]).
-static BYTES: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
+/// [`now`]). Cache-line padded per pool to eliminate cross-thread false sharing.
+static BYTES: [AlignedPair; N] = [const { AlignedPair::new() }; N];
 /// Only backing objects, with each tagged committed resource or whole heap
 /// in its own pool. Suballocated pieces update BYTES alone.
-static BACKING: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
-
+static BACKING: [AlignedPair; N] = [const { AlignedPair::new() }; N];
 /// `crate::heaps`' heaps by place, and the bytes of their pieces taken.
-static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static HEAPS: AlignedPair = AlignedPair::new();
+static IN_HEAPS: AlignedPair = AlignedPair::new();
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
 fn add(pool: Pool, place: Place, bytes: u64) {
-    BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
+    BYTES[pool as usize].0[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
 fn sub(pool: usize, place: usize, bytes: u64) {
-    BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
+    BYTES[pool].0[place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
@@ -214,25 +222,25 @@ pub(crate) fn try_heap(pool: Pool, heap: &ID3D12Heap) -> bool {
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
-    HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
+    HEAPS.0[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// A heap [`heap_of_pieces`] counted was released.
 pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
-    HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    HEAPS.0[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
 /// `pool`; [`piece_back`] when it is given back.
 pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
     add(pool, place, bytes);
-    IN_HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
+    IN_HEAPS.0[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// A piece [`piece`] counted was given back.
 pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     sub(pool as usize, place as usize, bytes);
-    IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    IN_HEAPS.0[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`;
@@ -244,7 +252,7 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) -> bool {
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
-    BACKING[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
+    BACKING[pool as usize].0[place as usize].fetch_add(bytes, Ordering::Relaxed);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -310,7 +318,7 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
-            BACKING[tag.pool as usize][tag.place as usize].fetch_sub(tag.bytes, Ordering::Relaxed);
+            BACKING[tag.pool as usize].0[tag.place as usize].fetch_sub(tag.bytes, Ordering::Relaxed);
         }
         left
     }
@@ -347,7 +355,7 @@ impl Account {
 /// layer's).
 pub(crate) fn now() -> Account {
     let mut pools = read_pools(&BYTES);
-    let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
+    let free_of = |i: usize| HEAPS.0[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS.0[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     let streamed_free = heaps.saturating_sub(taken);
@@ -356,8 +364,8 @@ pub(crate) fn now() -> Account {
     Account { pools, free, streamed_free }
 }
 
-fn read_pools(pools: &[[AtomicU64; 2]; N]) -> [[u64; 2]; N] {
-    pools.each_ref().map(|pool| pool.each_ref().map(|bytes| bytes.load(Ordering::Relaxed)))
+fn read_pools(pools: &[AlignedPair; N]) -> [[u64; 2]; N] {
+    pools.each_ref().map(|pool| pool.0.each_ref().map(|bytes| bytes.load(Ordering::Relaxed)))
 }
 
 fn telemetry_flag(value: Option<&OsStr>) -> bool {
@@ -436,7 +444,7 @@ impl MinuteSummary {
         let pager = crate::pager::vram_snapshot();
         let physical = Physical {
             tagged: read_pools(&BACKING),
-            parents: HEAPS.each_ref().map(|bytes| bytes.load(Ordering::Relaxed)),
+            parents: HEAPS.0.each_ref().map(|bytes| bytes.load(Ordering::Relaxed)),
             texture_backing: texheap.backing_bytes,
         };
         let mut used = read_pools(&BYTES);

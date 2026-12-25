@@ -15,7 +15,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,15 @@ fn class_bytes(i: usize) -> u64 {
 
 fn pieces_per_heap(i: usize) -> u64 {
     (HEAP_TARGET / class_bytes(i)).max(4)
+}
+
+fn heap_bytes(i: usize) -> u64 {
+    class_bytes(i) * pieces_per_heap(i)
+}
+
+#[inline]
+fn should_refill_class(active_mask: u32, class: usize, stock: u64) -> bool {
+    (active_mask & (1u32 << class)) != 0 && stock < pieces_per_heap(class) / 4 + 1
 }
 
 // ------------------------------------------------------------ switches
@@ -118,6 +127,9 @@ struct Class {
 
 struct Slabs {
     classes: Vec<Mutex<Class>>,
+    /// Bitmask of size classes requested at least once; avoids eagerly
+    /// committing ~60 MiB of L0 heaps for unused classes at startup.
+    active: AtomicU32,
     bytes: AtomicU64,
     heaps_released: AtomicU64,
     wake: Condvar,
@@ -141,6 +153,7 @@ fn slabs() -> Option<&'static Slabs> {
             classes: (0..CLASSES)
                 .map(|_| Mutex::new(Class { heaps: Vec::new(), free: Vec::new(), dirty: Vec::new(), parked: Vec::new() }))
                 .collect(),
+            active: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
             heaps_released: AtomicU64::new(0),
             wake: Condvar::new(),
@@ -165,7 +178,7 @@ fn make_heap(s: &Slabs, i: usize) -> bool {
     let Some(host) = crate::host::host() else { return false };
     let piece = class_bytes(i);
     let n = pieces_per_heap(i);
-    let size = piece * n;
+    let size = heap_bytes(i);
     if s.bytes.load(Relaxed) + size > bound() {
         return false;
     }
@@ -361,13 +374,6 @@ fn worker() {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    for i in 0..CLASSES {
-        make_heap(s, i);
-    }
-    if tracing::enabled!(tracing::Level::DEBUG) {
-        let (heaps, bytes, ..) = summary();
-        tracing::debug!(mb = bytes >> 20, heaps, "LARP_COPY_SLABS: initial standing PC heaps ready");
-    }
     let mut trimmed_at = Instant::now();
     loop {
         {
@@ -404,12 +410,14 @@ fn worker() {
             for p in free_again {
                 crate::host::retire(Back { piece: Some(p), class: i });
             }
-            let stock = {
-                let c = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
-                (c.free.len() + c.dirty.len()) as u64
-            };
-            if stock < pieces_per_heap(i) / 4 + 1 {
-                make_heap(s, i);
+            if (s.active.load(Relaxed) & (1u32 << i)) != 0 {
+                let stock = {
+                    let c = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
+                    u64::try_from(c.free.len().saturating_add(c.dirty.len())).unwrap_or(u64::MAX)
+                };
+                if should_refill_class(1u32 << i, i, stock) {
+                    make_heap(s, i);
+                }
             }
         }
         if trimmed_at.elapsed() >= Duration::from_secs(1) {
@@ -463,6 +471,7 @@ pub(crate) fn warm() {
 pub(crate) fn take(size: u64) -> Option<Slab> {
     let i = class_of(size)?;
     let s = slabs()?;
+    s.active.fetch_or(1u32 << i, Relaxed);
     let bytes = class_bytes(i);
     let piece = loop {
         let (p, here) = {
@@ -638,6 +647,91 @@ mod tests {
         assert_eq!(class_bytes(14), 960 << 10);
         assert!(pieces_per_heap(0) >= 64);
         assert!(pieces_per_heap(14) >= 4);
+    }
+
+    #[test]
+    fn lazy_classes_bound_standing_plus_separate_requests_across_wave_orderings() {
+        // Eager baseline across all 15 classes (64 KiB..960 KiB): 56.75 MiB.
+        let eager_total: u64 = (0..CLASSES).map(heap_bytes).sum();
+        assert_eq!(eager_total, 59_506_688); // 56.75 MiB
+
+        // Pure model of lazy activation + refill + separate fallback requests when
+        // a cold class misses before its first worker refill.
+        struct Sim {
+            active: u32,
+            stock: [u64; CLASSES],
+            standing: u64,
+            separate: u64,
+            cap: u64,
+        }
+        impl Sim {
+            fn new(cap: u64) -> Self {
+                Self { active: 0, stock: [0; CLASSES], standing: 0, separate: 0, cap }
+            }
+            fn request(&mut self, i: usize) {
+                self.active |= 1u32 << i;
+                if self.stock[i] > 0 {
+                    self.stock[i] -= 1;
+                } else {
+                    // Cold miss falls back to a separate `Host::shared_buffer` of `class_bytes(i)`.
+                    self.separate += class_bytes(i);
+                }
+            }
+            fn refill(&mut self) {
+                for i in 0..CLASSES {
+                    if should_refill_class(self.active, i, self.stock[i]) {
+                        let bytes = heap_bytes(i);
+                        if self.standing + bytes <= self.cap {
+                            self.standing += bytes;
+                            self.stock[i] += pieces_per_heap(i);
+                        }
+                    }
+                }
+            }
+            fn total(&self) -> u64 {
+                self.standing + self.separate
+            }
+        }
+
+        // Ordering 1: one live request per class across all 15 classes before first refill.
+        let mut all_one_wave = Sim::new(256 << 20);
+        for i in 0..CLASSES {
+            all_one_wave.request(i);
+        }
+        all_one_wave.refill();
+        // 56.75 MiB standing + 7.5 MiB separate misses = 64.25 MiB.
+        assert_eq!(all_one_wave.standing, eager_total);
+        assert_eq!(all_one_wave.separate, (1..=15u64).sum::<u64>() * STEP);
+        assert_eq!(all_one_wave.total(), eager_total + (120 * STEP));
+
+        // Ordering 2: two distinct live requests per class in classes 4..=15 (256..960 KiB, indices 3..15):
+        // (a) refill after both waves -> 44.8125 MiB standing + 14.25 MiB separate = 59.0625 MiB.
+        let mut two_waves_deferred = Sim::new(256 << 20);
+        for _ in 0..2 {
+            for i in 3..CLASSES {
+                two_waves_deferred.request(i);
+            }
+        }
+        two_waves_deferred.refill();
+        assert_eq!(two_waves_deferred.standing, 46_989_312); // 44.8125 MiB
+        assert_eq!(two_waves_deferred.separate, 14_942_208); // 14.25 MiB
+        assert_eq!(two_waves_deferred.total(), 61_931_520); // 59.0625 MiB
+
+        // (b) refill between wave 1 and wave 2 -> second wave hits standing stock,
+        // reducing total to 44.8125 + 7.125 = 51.9375 MiB (below 56.75 MiB eager baseline).
+        let mut two_waves_interleaved = Sim::new(256 << 20);
+        for i in 3..CLASSES {
+            two_waves_interleaved.request(i);
+        }
+        two_waves_interleaved.refill();
+        for i in 3..CLASSES {
+            two_waves_interleaved.request(i);
+        }
+        two_waves_interleaved.refill();
+        assert_eq!(two_waves_interleaved.standing, 46_989_312); // 44.8125 MiB
+        assert_eq!(two_waves_interleaved.separate, 7_471_104); // 7.125 MiB
+        assert_eq!(two_waves_interleaved.total(), 54_460_416); // 51.9375 MiB
+        assert!(two_waves_interleaved.total() < eager_total);
     }
 
     #[test]

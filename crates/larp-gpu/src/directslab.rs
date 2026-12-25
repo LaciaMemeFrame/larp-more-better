@@ -281,6 +281,11 @@ struct SlabPool<B> {
     next_id: u64,
     slabs: BTreeMap<u64, Slab<B>>,
     retired: VecDeque<Retired>,
+    /// Minimum `retired_at` currently present in `retired` (`u64::MAX` when empty).
+    /// Allows `drain_retired` to skip scanning in O(1) while `finished < min_retired_at`
+    /// without missing out-of-order late enqueues (where `Drop` sampled a smaller fence
+    /// value before acquiring the pool lock).
+    min_retired_at: u64,
 }
 
 impl<B> SlabPool<B> {
@@ -289,24 +294,32 @@ impl<B> SlabPool<B> {
             next_id: 1,
             slabs: BTreeMap::new(),
             retired: VecDeque::new(),
+            min_retired_at: u64::MAX,
         }
     }
 
     fn retire(&mut self, item: Retired) {
         let slab = self.slabs.get_mut(&item.slab_id).expect("live direct slab");
         slab.ranges.retire();
+        if item.retired_at < self.min_retired_at {
+            self.min_retired_at = item.retired_at;
+        }
         self.retired.push_back(item);
     }
 
     /// Drains all fence-completed retired slices back into their slabs and
     /// extracts any completely empty slabs to be dropped outside the lock.
     fn drain_retired(&mut self, finished: u64, dropped: &mut Vec<Slab<B>>) {
-        if self.retired.is_empty() {
+        if self.retired.is_empty() || finished < self.min_retired_at {
             return;
         }
+        let mut next_min = u64::MAX;
         for _ in 0..self.retired.len() {
             let item = self.retired.pop_front().expect("queued direct slab slice");
             if !item.ready(finished) {
+                if item.retired_at < next_min {
+                    next_min = item.retired_at;
+                }
                 self.retired.push_back(item);
                 continue;
             }
@@ -319,6 +332,7 @@ impl<B> SlabPool<B> {
                 dropped.push(slab);
             }
         }
+        self.min_retired_at = next_min;
     }
 }
 
@@ -609,6 +623,15 @@ fn gpu_upload(host: &crate::host::Host) -> bool {
     card_mapped_supported(d3d12, d3d12 || host.verified_cvv_local_vram())
 }
 
+fn create_lock_for(kind: PoolKind) -> &'static Mutex<()> {
+    static UPLOADED: Mutex<()> = Mutex::new(());
+    static TAKEN: Mutex<()> = Mutex::new(());
+    match kind {
+        PoolKind::Uploaded => &UPLOADED,
+        PoolKind::Taken => &TAKEN,
+    }
+}
+
 fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64, first_len: Option<u64>) -> Option<DirectAlloc> {
     let finished = crate::host::finished();
     let mut dropped = Vec::new();
@@ -622,38 +645,49 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64, first_l
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
         None => {
-            let figures = crate::cardmem::figures_readonly(false);
-            let card_budget = figures.map_or(0, |f| f.budget);
-            let over_budget = crate::cardmem::look_state() == crate::cardmem::LookState::PastBudget
-                || figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target());
-            if !may_grow_slab(STATS[3].load(Ordering::Relaxed), STATS[1].load(Ordering::Relaxed), card_budget, over_budget) {
-                return None;
+            // Serialize cold 4 MiB slab creation per pool so concurrent misses
+            // share one newly allocated slab instead of bursting N×4 MiB.
+            let _creating = create_lock_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+            let retry = {
+                let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+                pool.try_take(alloc_len)
+            };
+            if let Some(h) = retry {
+                h
+            } else {
+                let figures = crate::cardmem::figures_readonly(false);
+                let card_budget = figures.map_or(0, |f| f.budget);
+                let over_budget = crate::cardmem::look_state() == crate::cardmem::LookState::PastBudget
+                    || figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target());
+                if !may_grow_slab(STATS[3].load(Ordering::Relaxed), STATS[1].load(Ordering::Relaxed), card_budget, over_budget) {
+                    return None;
+                }
+                // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
+                let (buf, data) = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, SLAB_SIZE, true)?;
+                if data.is_null() {
+                    return None;
+                }
+                crate::host::name(&buf, || match kind {
+                    PoolKind::Uploaded => "direct slab: uploaded buffer objects (4 MiB)".into(),
+                    PoolKind::Taken => "direct slab: taken WC buffers (4 MiB)".into(),
+                });
+                // SAFETY: a live buffer.
+                let base_gpu = unsafe { buf.GetGPUVirtualAddress() };
+                let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+                let slab_id = pool.next_id;
+                pool.next_id += 1;
+                let ret_buf = buf.clone();
+                pool.slabs.insert(
+                    slab_id,
+                    Slab {
+                        backing: MappedSlab { buffer: buf, data, gpu: base_gpu },
+                        ranges: SlabRanges { bump: alloc_len, live: 1, ..SlabRanges::default() },
+                    },
+                );
+                STATS[0].fetch_add(1, Ordering::Relaxed);
+                STATS[1].fetch_add(SLAB_SIZE, Ordering::Relaxed);
+                (slab_id, 0, ret_buf, data, base_gpu, false)
             }
-            // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
-            let (buf, data) = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, SLAB_SIZE, true)?;
-            if data.is_null() {
-                return None;
-            }
-            crate::host::name(&buf, || match kind {
-                PoolKind::Uploaded => "direct slab: uploaded buffer objects (4 MiB)".into(),
-                PoolKind::Taken => "direct slab: taken WC buffers (4 MiB)".into(),
-            });
-            // SAFETY: a live buffer.
-            let base_gpu = unsafe { buf.GetGPUVirtualAddress() };
-            let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
-            let slab_id = pool.next_id;
-            pool.next_id += 1;
-            let ret_buf = buf.clone();
-            pool.slabs.insert(
-                slab_id,
-                Slab {
-                    backing: MappedSlab { buffer: buf, data, gpu: base_gpu },
-                    ranges: SlabRanges { bump: alloc_len, live: 1, ..SlabRanges::default() },
-                },
-            );
-            STATS[0].fetch_add(1, Ordering::Relaxed);
-            STATS[1].fetch_add(SLAB_SIZE, Ordering::Relaxed);
-            (slab_id, 0, ret_buf, data, base_gpu, false)
         }
     };
 
@@ -1193,6 +1227,59 @@ mod tests {
         let list = host.new_list().expect("advance retirement fence");
         list.close();
         host.execute(&[&list]);
+    }
+
+    #[test]
+    fn drain_retired_reclaims_out_of_order_late_enqueue_and_skips_while_below_min() {
+        let mut pool: SlabPool<()> = SlabPool::new();
+        let slab_id = 1;
+        // Keep 1 anchor slice live (`offset = 3 * ALIGN`) so the slab stays live
+        // across all 128 rounds, then retire it at the end to verify slab eviction.
+        pool.slabs.insert(
+            slab_id,
+            Slab {
+                backing: (),
+                ranges: SlabRanges { bump: 4 * ALIGN, live: 4, ..SlabRanges::default() },
+            },
+        );
+        let mut dropped = Vec::new();
+
+        // Out-of-order scenario: enqueue(9) -> drain(7) -> late enqueue(7) -> drain(7).
+        // `Drop` samples the fence before locking, so a smaller `retired_at` can arrive
+        // after a drain at the same `finished` value and MUST still be reclaimed.
+        pool.retire(Retired { slab_id, offset: 0, len: ALIGN, retired_at: 9, reusable: true });
+        assert_eq!(pool.min_retired_at, 9);
+        pool.drain_retired(7, &mut dropped);
+        assert_eq!(pool.retired.len(), 1);
+        assert_eq!(pool.min_retired_at, 9);
+
+        pool.retire(Retired { slab_id, offset: ALIGN, len: ALIGN, retired_at: 7, reusable: true });
+        assert_eq!(pool.min_retired_at, 7);
+        pool.drain_retired(7, &mut dropped);
+        assert_eq!(pool.retired.len(), 1, "late enqueue at 7 must be reclaimed at finished=7");
+        assert_eq!(pool.min_retired_at, 9, "survivor minimum must recompute to 9");
+        assert!(pool.slabs[&slab_id].ranges.free.spans.contains_key(&ALIGN));
+
+        // 128 rounds of retire(9) -> drain(8) (fast O(1) skip) -> drain(9) (reclaim).
+        let mut cur_offset = 2 * ALIGN;
+        for _ in 0..128 {
+            pool.retire(Retired { slab_id, offset: cur_offset, len: ALIGN, retired_at: 9, reusable: true });
+            pool.drain_retired(8, &mut dropped);
+            assert_eq!(pool.min_retired_at, 9);
+            pool.drain_retired(9, &mut dropped);
+            assert!(pool.retired.is_empty());
+            assert_eq!(pool.min_retired_at, u64::MAX);
+            // Re-take slice so slab keeps working across rounds.
+            let (taken_at, _) = pool.slabs.get_mut(&slab_id).unwrap().ranges.take(ALIGN).expect("reclaimed slice");
+            cur_offset = taken_at;
+        }
+        // Retire both the loop slice and the anchor slice; final drain empties and drops the slab.
+        pool.retire(Retired { slab_id, offset: cur_offset, len: ALIGN, retired_at: 10, reusable: true });
+        pool.retire(Retired { slab_id, offset: 3 * ALIGN, len: ALIGN, retired_at: 10, reusable: true });
+        pool.drain_retired(10, &mut dropped);
+        assert_eq!(dropped.len(), 1);
+        assert!(pool.retired.is_empty());
+        assert_eq!(pool.min_retired_at, u64::MAX);
     }
 
     #[test]

@@ -131,23 +131,12 @@ type Factory = *const Object;
 
 /// Opens `path` for reading; the file object owns the handle.
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ: u32 = 1;
-    const OPEN_EXISTING: u32 = 3;
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too; flags are
-    // passed through untouched (DirectStorage handles random worker reads).
-    let handle = super::files::open_w_as_given(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
+    // Goes through `files`, so paths on our virtual drives and archives a mod
+    // loader replaces work too; no flags (DirectStorage handles random worker reads).
+    let handle = super::files::open_for_dstorage(path);
     // SAFETY: the title passes a NUL-terminated path.
     let path_slice = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();

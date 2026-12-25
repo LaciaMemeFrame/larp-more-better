@@ -19,3 +19,23 @@ The fix only changes anything behind an upscaler: use `rr_mode = "balanced"` or
 `"quality"`; with `rr_mode = "native"` (DLAA) there is no render scale to correct.
 
 Place `lmb.toml` next to `larp-launcher.exe` (port root) to use it as the default config.
+
+## Additional open PRs merged for this hardware/settings
+
+Selected for Windows 11 + NVIDIA RTX 4060 8 GB (Ada) + Ryzen 5 3600 + 2560x1080 +
+v0.8.1 PS5 Pro / Beer RR / DLSS RR / XeSS FG / 8 GB VRAM setup. All are still open
+upstream PRs (not official releases):
+
+- 8 GB VRAM / textures / streaming: #752, #740, #775, #792, #809, #751, #622, #623,
+  #498, #497, #614, #485
+- Ray Reconstruction / Beer RR / reflections / shadows: #743, #735, #554, #491, #736,
+  #683, #459, #552, #578
+- Window / display / mod compatibility: #742, #738
+- Crashes / pools / long sessions / descriptors / GPU hot paths: #505, #492, #613,
+  #219, #304, #518, #519, #517, #516
+
+The upstream PRs that are AMD/Intel/Wine/Linux/hybrid-GPU/controller/DLSS5-NR/locale
+specific were left out. Merge conflicts in #622/#623 (docs), #736 (energy shader
+keep-bright fix combined with firefly clamp), #505 (module list), #519 (tests) and
+#516 (HotEntry layout) were resolved by hand; #219/#517 duplicate helper was deduped.
+

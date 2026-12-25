@@ -4227,12 +4227,64 @@ thread_local! {
 /// rests in the shader-read and copy-source states
 /// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
 /// thread's place ([`placed_pages`]). Never 0.
+const LOADED_DEDUP_MAX_BYTES: usize = 512 << 10;
+const LOADED_DEDUP_PRUNE_AT: usize = 65_536;
+
+type DedupMap = HashMap<([u32; 14], [u8; 32]), std::sync::Weak<Hosted>>;
+
+fn loaded_dedup_map() -> &'static Mutex<DedupMap> {
+    static MAP: std::sync::OnceLock<Mutex<DedupMap>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn loaded_dedup_from_env(raw: Option<&str>) -> bool {
+    let Some(v) = raw.map(|s| s.trim().to_ascii_lowercase()) else {
+        return true;
+    };
+    !matches!(v.as_str(), "0" | "off" | "false" | "no")
+}
+
+fn loaded_dedup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = loaded_dedup_from_env(std::env::var("LARP_LOADED_DEDUP").ok().as_deref());
+        if on {
+            tracing::info!(
+                max_kib = LOADED_DEDUP_MAX_BYTES >> 10,
+                "mips: immutable loaded-texture content dedup enabled (default on; LARP_LOADED_DEDUP=0 disables)"
+            );
+        } else {
+            tracing::info!(
+                "mips: immutable loaded-texture content dedup disabled (LARP_LOADED_DEDUP=0)"
+            );
+        }
+        on
+    })
+}
+
+fn loaded_dedup_eligible(key: &[u32; 14], len: usize) -> bool {
+    // Exclude empty, large textures, and RT/DSV/UAV resources (`flags & 0x7`).
+    len > 0 && len <= LOADED_DEDUP_MAX_BYTES && (key[12] & 0x7) == 0
+}
+
+fn loaded_dedup_lookup_or_prune(map: &mut DedupMap, dedup_key: ([u32; 14], [u8; 32])) -> Option<Arc<Hosted>> {
+    if let Some(weak) = map.get(&dedup_key) {
+        if let Some(hosted) = weak.upgrade() {
+            return Some(hosted);
+        }
+        map.remove(&dedup_key);
+    }
+    if map.len() > LOADED_DEDUP_PRUNE_AT {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    None
+}
+
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
-    let hosted = shape.as_deref().and_then(Hosted::for_loaded);
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]
@@ -4240,6 +4292,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         // SAFETY: the title's storage read filled this range before placement.
         unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
     };
+    let dedup_key = (loaded_dedup_enabled() && loaded_dedup_eligible(&key, bytes.len()))
+        .then(|| (key, *blake3::hash(bytes).as_bytes()));
+    let dedup_hit = dedup_key.and_then(|dk| {
+        let mut map = loaded_dedup_map().lock().unwrap_or_else(|e| e.into_inner());
+        loaded_dedup_lookup_or_prune(&mut map, dk)
+    });
     let prefix_len = l.row_prefix_len.min(bytes.len());
     let row_prefix = (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]));
     let range = Range {
@@ -4268,41 +4326,56 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false, relocated_from: None })),
     };
     let mut ops = Vec::new();
-    match (&shape, &hosted) {
-        (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
-            if d.upload.is_some() && mips_precreate_enabled() {
-                let _ = hosted.texture(crate::texevents::Maker::Thread);
+    let mut chosen_hosted: Option<Arc<Hosted>> = None;
+    let mut uploaded = false;
+    if let (Some(shape), Some(shared)) = (&shape, dedup_hit) {
+        let saved = shared.bytes().unwrap_or(l.size);
+        add(LOADED_DEDUP_HITS, 1);
+        add(LOADED_DEDUP_BYTES, saved);
+        ops.push(Op::Shows { handle: 0, hosted: shared.clone() });
+        record.shown = Some((0, shape.clone(), shared.clone()));
+        chosen_hosted = Some(shared);
+    } else {
+        let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+        match (&shape, &hosted) {
+            (Some(shape), Some(hosted)) if !bytes.is_empty() => {
+                let mips = shape.layout().desc.mips;
+                let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
+                uploaded = d.upload.is_some();
+                if uploaded && mips_precreate_enabled() {
+                    let _ = hosted.texture(crate::texevents::Maker::Thread);
+                }
+                let layout = shape.layout();
+                let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+                let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
+                if d.misplaced || missing > 0 {
+                    premise(PLACE, || {
+                        format!(
+                            "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
+                             where the layout puts them (size {:#x}): not uploaded",
+                            l.size, layout.size
+                        )
+                    });
+                }
+                if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
+                    && let Some(loading) = record.loaded.as_mut()
+                {
+                    loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                }
+                ops.extend(d.upload);
+                ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+                record.shown = Some((0, shape.clone(), hosted.clone()));
+                chosen_hosted = Some(hosted.clone());
             }
-            let layout = shape.layout();
-            let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-            let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
-                premise(PLACE, || {
-                    format!(
-                        "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                         where the layout puts them (size {:#x}): not uploaded",
-                        l.size, layout.size
-                    )
-                });
-            }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                && let Some(loading) = record.loaded.as_mut()
-            {
-                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
-            }
-            ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
-            record.shown = Some((0, shape.clone(), hosted.clone()));
+            _ => premise(PLACE, || {
+                format!(
+                    "the layout library knows no console layout of loaded texture {texture:#x}'s description, or it has \
+                     no bytes: it is not uploaded"
+                )
+            }),
         }
-        _ => premise(PLACE, || {
-            format!(
-                "the layout library knows no console layout of loaded texture {texture:#x}'s description, or it has \
-                 no bytes: it is not uploaded"
-            )
-        }),
     }
+    let hosted = chosen_hosted;
     let handle = with_mips(|m| {
         let handle = insert(m, record);
         if handle == HANDLE {
@@ -4318,6 +4391,18 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         }
         handle
     });
+    // Publish to the dedup cache strictly after OPS.publish queued Op::Upload
+    // so concurrent callers never enqueue Op::Shows ahead of the initial upload.
+    if handle != HANDLE
+        && uploaded
+        && let (Some(dk), Some(hosted)) = (dedup_key, hosted.as_ref())
+    {
+        let mut map = loaded_dedup_map().lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > LOADED_DEDUP_PRUNE_AT {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        map.entry(dk).or_insert_with(|| Arc::downgrade(hosted));
+    }
     if handle != HANDLE {
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
@@ -5076,7 +5161,9 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const LOADED_DEDUP_HITS: usize = 44;
+const LOADED_DEDUP_BYTES: usize = 45;
+const COUNTS: usize = 46;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -5130,10 +5217,12 @@ pub(crate) fn line(frames: f64) {
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
-                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled at the place {:.2} MB; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
+                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made), deduplicated {:.2} ({:.2} MB saved); detiled at the place {:.2} MB; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
                 c[LOADED_HANDED],
                 c[LOADED_RELEASED],
                 c[UNNAMED],
+                c[LOADED_DEDUP_HITS],
+                mb(LOADED_DEDUP_BYTES),
                 mb(LOADED_BYTES),
                 c[OBJECTS_MADE],
                 c[IMAGES_UPLOAD],
@@ -5750,5 +5839,31 @@ mod wddm_spill_tests {
                 });
             },
         );
+    }
+
+    #[test]
+    fn loaded_dedup_eligibility_and_weak_reuse() {
+        assert!(loaded_dedup_from_env(None));
+        assert!(loaded_dedup_from_env(Some("")));
+        assert!(loaded_dedup_from_env(Some("1")));
+        assert!(!loaded_dedup_from_env(Some("0")));
+        assert!(!loaded_dedup_from_env(Some("off")));
+        assert!(!loaded_dedup_from_env(Some("FALSE")));
+
+        let mut key = [0u32; 14];
+        assert!(loaded_dedup_eligible(&key, 4096));
+        assert!(!loaded_dedup_eligible(&key, 0));
+        assert!(!loaded_dedup_eligible(&key, LOADED_DEDUP_MAX_BYTES + 1));
+        key[12] = 1; // RT flag
+        assert!(!loaded_dedup_eligible(&key, 4096));
+
+        let mut map = DedupMap::new();
+        let dk = ([0u32; 14], [7u8; 32]);
+        let h = Hosted::for_test(0);
+        map.insert(dk, Arc::downgrade(&h));
+        assert!(Arc::ptr_eq(&loaded_dedup_lookup_or_prune(&mut map, dk).unwrap(), &h));
+        drop(h);
+        assert!(loaded_dedup_lookup_or_prune(&mut map, dk).is_none());
+        assert!(map.is_empty());
     }
 }

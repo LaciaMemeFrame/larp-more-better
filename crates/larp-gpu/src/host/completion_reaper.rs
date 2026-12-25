@@ -249,6 +249,11 @@ impl Reaper {
 
 impl ReaperInner {
     fn run(&self) {
+        let govern_prio = crate::host::bg_helper_below_normal();
+        let mut prio_lowered = govern_prio;
+        if prio_lowered {
+            crate::host::set_bg_helper_priority(true);
+        }
         let mut batch = Vec::with_capacity(BATCH);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -264,6 +269,16 @@ impl ReaperInner {
                 self.changed.notify_all();
             }
             drop(pending);
+            if govern_prio {
+                let urgent = self.pressure.load(Ordering::Relaxed);
+                if urgent && prio_lowered {
+                    crate::host::set_bg_helper_priority(false);
+                    prio_lowered = false;
+                } else if !urgent && !prio_lowered {
+                    crate::host::set_bg_helper_priority(true);
+                    prio_lowered = true;
+                }
+            }
             let started = super::slow_submit::info_start();
             for item in batch.drain(..) {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(item))).is_err() {
@@ -437,5 +452,15 @@ mod tests {
         assert_eq!(reaper.inner.pending.lock().unwrap().free_deques.len(), 1);
         // Dropping `reaper` must cleanly stop and join the worker thread.
         drop(reaper);
+    }
+
+    #[test]
+    fn bg_helper_below_normal_defaults_on_and_honors_disable_values() {
+        for raw in [None, Some(""), Some("1"), Some(" on "), Some("true")] {
+            assert!(crate::host::parse_bg_helper_below_normal(raw), "{raw:?}");
+        }
+        for raw in ["0", " off ", "FALSE", "no"] {
+            assert!(!crate::host::parse_bg_helper_below_normal(Some(raw)), "{raw}");
+        }
     }
 }

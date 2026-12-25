@@ -39,3 +39,25 @@ specific were left out. Merge conflicts in #622/#623 (docs), #736 (energy shader
 keep-bright fix combined with firefly clamp), #505 (module list), #519 (tests) and
 #516 (HotEntry layout) were resolved by hand; #219/#517 duplicate helper was deduped.
 
+## GTA Hub (Forgejo) PRs merged on 2026-12-25 (`integrate-gtahub`)
+
+Four PRs from `https://git.gtahub.st/larp-more-better/larp-more-better/pulls` were
+taken for the same hardware (RTX 4060 8 GB, Ryzen 5 3600, 2560x1080, `rr_raw = true`):
+
+- #125 — `perf(subrender): 8 recording threads on 6C/12T CPUs` (Ryzen 5 3600 gets 8
+  workers instead of 5; tested by the author on a 7500X3D, +8 fps / p99 -5 ms).
+- #146 — `fix(poolheap): stay out of 3-5 fps after a settings change on 8 GB cards`
+  (reuses the released alias-pool heap instead of placing a second one beside it).
+- #147 — `fix(rr): read the views a raw pass needs from the copy its dispatch was
+  bound with` (live log had 9 `LARP_RR_RAW_BLOCKED` "not bound" frames).
+- #143 — `fix(rr): keep water and glass reflections on the card so every frame
+  reaches Ray Reconstruction` (live log had water/glass guides dropped on many frames).
+
+Adaptation: GTA Hub #143's `kept.rs` called `MismatchRing::acquire()`, which in our
+tree is `#[cfg(test)]` after #735/#826; changed to the production `try_acquire()`.
+
+Not taken: #148 is already covered by #736 (`finite_radiance` + 48 cap in
+`rrraw/layers.rs`); #142 is untested on 8/12 GB and raises VRAM sharing; #141 changes
+the look of reflections; #151 is not needed with an explicit `stream_budget = 6236`
+(`pager_refusals=0`); #149 defaults to RTX 30 only; #137 is ultrawide/launcher work.
+

@@ -54,6 +54,9 @@ const SR_RESET_ENTRY: [u8; 7] = [0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
 const ALPHA_RESOLVE_PICK: usize = 0x004D_773E;
 const WATER_RESOLVE_PICK: usize = 0x004D_75D3;
 const FULL_GRID_TIER: u8 = 3;
+const SCREEN_SPACE_PICK: usize = 0x0359_2879;
+const PICKED_FROM_ONE_UP: [u8; 3] = [0x0F, 0x93, 0xC0];
+const NEVER_PICKED: [u8; 3] = [0xB0, 0x00, 0x90];
 const SR_FRAME_UPDATE: usize = 0x0022_AEE0;
 const SR_FRAME_UPDATE_ENTRY: [u8; 6] = [0x56, 0x53, 0x48, 0x83, 0xEC, 0x28];
 const SR_DESTROY: usize = 0x0358_D170;
@@ -484,6 +487,16 @@ unsafe fn arm_pane_rates(base: usize, reset_hooked: bool, destroy_hooked: bool, 
     PANES_ARMED.store(true, Release);
 }
 
+unsafe fn leave_out_the_screen(base: usize) {
+    if !larp_gpu::rrhit::reflection_cut_enabled() || !larp_gpu::dlss::rr_requested() {
+        return;
+    }
+    match unsafe { larp_loader::callhook::patch_bytes(base + SCREEN_SPACE_PICK, &PICKED_FROM_ONE_UP, &NEVER_PICKED) } {
+        Ok(()) => tracing::info!("RT Ultra: reflections are traced with no pieces of the last picture"),
+        Err(e) => tracing::warn!("RT Ultra: reflections still take pieces of the last picture ({e})"),
+    }
+}
+
 unsafe fn take_pane_rates(base: usize) {
     let stock = STOCK_PANES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(stock) = stock.as_ref().filter(|stock| stock.base == base) else { return };
@@ -882,6 +895,7 @@ pub fn install(base: usize) -> bool {
         let by_grid = pick_resolves_by_grid(base);
         arm_full_rate(base, boot_full_rate(), destroy.is_ok(), by_grid);
         arm_pane_rates(base, reset.is_ok(), destroy.is_ok(), by_grid);
+        leave_out_the_screen(base);
     }
     install_tuning(base, guarded, reset.is_ok() && destroy.is_ok());
     reset.is_ok()
@@ -1780,6 +1794,31 @@ mod tests {
     }
 
     #[test]
+    fn reflections_leave_out_the_last_picture_only_with_the_cut_under_ray_reconstruction() {
+        if in_a_child_of_its_own() {
+            return;
+        }
+        let other = [0x0F, 0x92, 0xC0];
+        for (cut, rr, before, after) in [
+            (false, true, PICKED_FROM_ONE_UP, PICKED_FROM_ONE_UP),
+            (true, false, PICKED_FROM_ONE_UP, PICKED_FROM_ONE_UP),
+            (true, true, other, other),
+            (true, true, PICKED_FROM_ONE_UP, NEVER_PICKED),
+        ] {
+            let mock = title_guard::Guarded::new(0x0880_0000);
+            larp_gpu::rrhit::set_reflection_cut_enabled(cut);
+            ray_reconstruction(rr);
+            unsafe {
+                write(mock.base, SCREEN_SPACE_PICK, before);
+                prepare_baked(mock.base);
+                assert_eq!(read::<[u8; 3]>(mock.base, SCREEN_SPACE_PICK), after, "cut {cut}, RR {rr}");
+            }
+            BASE.store(0, Relaxed);
+        }
+        ray_reconstruction(false);
+    }
+
+    #[test]
     fn the_opaque_rate_leaves_the_panes_alone() {
         if in_a_child_of_its_own() {
             return;
@@ -2047,6 +2086,7 @@ pub fn prepare_baked(base: usize) {
         let by_grid = pick_resolves_by_grid(base);
         arm_full_rate(base, boot_full_rate(), true, by_grid);
         arm_pane_rates(base, true, true, by_grid);
+        leave_out_the_screen(base);
     }
     install_tuning(base, guarded, true);
 }

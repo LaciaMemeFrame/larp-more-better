@@ -824,7 +824,7 @@ unsafe extern "C" fn on_sr_frame_update(_regs: *mut larp_loader::callhook::Regs)
             && unsafe { read::<u8>(base, SR_ACTIVE) == 1 && read::<u8>(base, SR_DENOISER_ACTIVE) == 1 };
         unsafe {
             sync_upscale(base);
-            STOCK_GLOBALS.sync_lobe_bias(base, cut);
+            STOCK_GLOBALS.sync_lobe_bias(base, cut && !larp_gpu::rrdecode::frontdoor::mixes_reserve());
         }
     }
 }
@@ -1816,6 +1816,42 @@ mod tests {
             BASE.store(0, Relaxed);
         }
         ray_reconstruction(false);
+    }
+
+    #[test]
+    fn the_reflection_lobe_keeps_the_titles_value_only_while_the_reserve_light_is_mixed_in() {
+        const CHILD: &str = "LARP_TEST_RESERVE_LOBE";
+        if std::env::var_os(CHILD).is_none() {
+            for raw_light in [None, Some("0")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CHILD, "1")
+                    .env("LARP_RR_REFLECTION_CUT", "1")
+                    .env_remove("LARP_RR_RAW_LIGHT");
+                if let Some(raw_light) = raw_light {
+                    child.env("LARP_RR_RAW_LIGHT", raw_light);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            }
+            return;
+        }
+
+        let mixed = std::env::var_os("LARP_RR_RAW_LIGHT").is_none();
+        let mock = title_guard::Guarded::new(0x0880_0000);
+        let base = mock.base;
+        larp_gpu::rrdecode::frontdoor::run_opaque_cut_for_test();
+        BASE.store(base, Relaxed);
+        unsafe {
+            write(base, SR_ACTIVE, 1u8);
+            write(base, SR_DENOISER_ACTIVE, 1u8);
+            write(base, SR_LOBE_BIAS, 0.2f32);
+            on_sr_frame_update(std::ptr::null_mut());
+            assert_eq!(read::<f32>(base, SR_LOBE_BIAS), if mixed { 0.2 } else { 0.0 }, "reserve mixed: {mixed}");
+        }
+        BASE.store(0, Relaxed);
     }
 
     #[test]

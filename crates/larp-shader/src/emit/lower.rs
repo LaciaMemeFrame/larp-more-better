@@ -7206,6 +7206,7 @@ impl<'a> Lower<'a> {
                     self.close_span();
                     self.meeting_barrier();
                 }
+                self.raw_before(b, i)?;
                 self.inst(b, i)?;
                 self.hdr_blit(b, i);
                 self.hdr_vignette(b, i);
@@ -17960,6 +17961,7 @@ impl<'a> Lower<'a> {
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
+                let r = self.raw_weight(inst, r)?;
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {

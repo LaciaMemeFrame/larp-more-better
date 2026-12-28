@@ -29,6 +29,7 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -1038,6 +1039,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
+        self.publish_oldest_pending();
         Some(Job {
             lane: id,
             buffer,
@@ -1090,11 +1092,13 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let submitted_at = super::dstorage::queue_age_now();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => {
+                Command::Read(mut request, into) => {
+                    request.submitted_at = submitted_at;
                     lane.pending_title += usize::from(matches!(into, Some(Destination::Title)));
                     lane.reads.push_back((seq, request, now, into));
                 }
@@ -1105,7 +1109,20 @@ impl Lanes {
             }
         }
         lane.flush();
+        self.publish_oldest_pending();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+    }
+
+    fn publish_oldest_pending(&self) {
+        if !super::dstorage::queue_age_observed() {
+            return;
+        }
+        let oldest = self
+            .lanes
+            .values()
+            .filter_map(|lane| lane.reads.front().and_then(|(_, req, ..)| req.submitted_at))
+            .min();
+        super::dstorage::publish_queue_age(oldest);
     }
 }
 
@@ -1220,6 +1237,7 @@ fn close_lane(id: u64) {
             .unwrap_or_else(|e| e.into_inner());
     }
     lanes.lanes.remove(&id);
+    lanes.publish_oldest_pending();
     scheduler.finished.notify_all();
     drop(lanes);
     drop(dropped_requests);
@@ -1320,6 +1338,7 @@ impl Request {
 /// request is still queued or running (larp #5461).
 struct QueuedRequest {
     request: Request,
+    submitted_at: Option<Instant>,
 }
 
 impl QueuedRequest {
@@ -1327,7 +1346,10 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self {
+            request,
+            submitted_at: None,
+        }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and

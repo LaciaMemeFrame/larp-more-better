@@ -12,6 +12,11 @@ use crate::{
     resource::{self, HostTexture},
 };
 
+#[path = "rr_glass.rs"]
+pub(crate) mod glass;
+#[path = "rr_pane_memory.rs"]
+mod pane_memory;
+
 static EXPOSURE_KNEE: OnceLock<AtomicBool> = OnceLock::new();
 
 fn exposure_knee_switch() -> &'static AtomicBool {
@@ -29,6 +34,14 @@ pub fn exposure_knee_enabled() -> bool {
 
 pub fn set_exposure_knee_enabled(on: bool) {
     exposure_knee_switch().store(on, Relaxed);
+}
+
+pub fn glass_memory_enabled() -> bool {
+    pane_memory::wanted()
+}
+
+pub fn set_glass_memory_enabled(on: bool) {
+    pane_memory::want(on);
 }
 
 fn resolve_options(guided: bool, exposure_knee: bool) -> u32 {
@@ -1222,6 +1235,9 @@ fn decode(
             &req.camera,
             extras,
         );
+        if let Ok((outputs, _)) = &result {
+            glass::describe(list, size, &depth, req.inverted, &req.camera, outputs);
+        }
         if result.is_ok()
             && let Some((_, p)) = &wet
         {
@@ -1989,9 +2005,9 @@ float channel(float c) {
     return isfinite(c) && c >= 0.0 ? c : 0.0;
 }
 
-float3 guard_layer(float3 c, float e) {
+float3 guard_layer(float3 c) {
     c = float3(channel(c.r), channel(c.g), channel(c.b));
-    float peak = max(c.r, max(c.g, c.b)) * e;
+    float peak = max(c.r, max(c.g, c.b));
     if (peak > 48.0) {
         uint prior;
         counters.InterlockedAdd(0, 1, prior);
@@ -2006,12 +2022,12 @@ void resolve_pane(uint3 id : SV_DispatchThreadID) {
     uint2 p = id.xy;
     if (any(p >= size)) return;
     uint owner = owners[p];
-    bool owned = owner != 0xffffffffu && (owner & 0x20000000u) == 0u;
+    bool owned = owner != 0xffffffffu;
     float e = exposure.Load(int3(0, 0, 0));
     float3 c = 0.0;
     float d = 10000.0;
     if (owned && isfinite(e) && e > 0.0) {
-        c = guard_layer(radiance[p], e);
+        c = guard_layer(radiance[p]);
         float hit = distance_in[p];
         if (isfinite(hit) && hit != 0.0) d = hit < 0.0 || hit >= 10000.0 ? -10000.0 : -hit;
     }
@@ -2139,11 +2155,12 @@ fn geometry_reads(command: usize, size: [u32; 2]) -> Option<([(Option<Surface>, 
     })
 }
 
-pub(crate) const LIVE_SHADERS: [(&str, windows::core::PCSTR); 4] = [
+pub(crate) const LIVE_SHADERS: [(&str, windows::core::PCSTR); 5] = [
     ("rr_resolve", s!("resolve")),
     ("rr_reset", s!("reset")),
     ("rr_pane_resolve", s!("resolve_pane")),
     ("rr_pane_reset", s!("reset_pane")),
+    pane_memory::LIVE,
 ];
 
 pub(crate) fn compile_live_pass(device: &ID3D12Device, source: &str, entry: windows::core::PCSTR) -> Result<Pass, String> {
@@ -2183,6 +2200,12 @@ pub(crate) fn prewarm_pipelines(device: &ID3D12Device) {
         compile_live_pass(device, KEEP, s!("keep"))
             .inspect_err(|error| tracing::warn!(%error, "RR reserve light pipeline warm-up failed"))
     });
+    if glass::wanted() || pane_memory::wanted() {
+        glass::prewarm(device);
+    }
+    if pane_memory::wanted() {
+        pane_memory::prewarm(device);
+    }
     PIPELINES.get_or_init(|| {
         [(RESOLVE, s!("resolve")), (RESET, s!("reset"))].map(|(source, entry)| {
             compile_live_pass(device, source, entry)
@@ -3269,6 +3292,7 @@ pub struct PaneResolve {
     pub grid: [u32; 2],
     pub reads: [usize; 4],
     pub writes: [usize; 3],
+    pub camera: Option<crate::dlssfg::Camera>,
 }
 
 static PANE_PIPELINES: OnceLock<[Result<Pass, String>; 2]> = OnceLock::new();
@@ -3363,6 +3387,7 @@ fn enqueue_pane<const N: usize, const R: usize, const W: usize>(
     writes: [(Option<Surface>, DXGI_FORMAT); W],
     pane: Option<usize>,
     prepass: Option<Arc<crate::rrhit::PaneNoise>>,
+    camera: Option<crate::dlssfg::Camera>,
 ) -> Result<(), Refused> {
     let device = &crate::host::host().ok_or_else(|| Refused::retry(ResetRefusal::Pipeline, "no host device"))?.device;
     let pass = pane_pipeline(device, pane.is_none()).map_err(Refused::of(ResetRefusal::Pipeline))?;
@@ -3416,6 +3441,12 @@ fn enqueue_pane<const N: usize, const R: usize, const W: usize>(
                 barriers::flush(list);
                 list.mark_work();
                 list.foreign(|| pane_dispatch(list, &pass, lease.slot.as_ref().unwrap(), &words, counter.as_deref()));
+                if let ([(radiance, _), (distance, _), (owners, _), (exposure, format)], [(Some(spatial), _), _, (history, _)]) =
+                    (&reads[..], &writes[..])
+                {
+                    let light = pane_memory::Light { radiance, exposure: (exposure, *format), spatial, history: history.as_ref(), camera };
+                    glass::keep(list, device, pane, [words[0], words[1]], distance, owners, &light);
+                }
                 state.after_foreign(list);
                 if let (Some(layer), Some(counter), Some(epoch)) = (pane, counter, epoch) {
                     counter.lend(list);
@@ -3517,7 +3548,7 @@ pub unsafe fn resolve_pane(command: usize, r: PaneResolve, prepass: Arc<crate::r
         pane_shape(&r)?;
         let (reads, writes) = PaneSurfaces::of(&r).all()?;
         let words = [r.size[0], r.size[1], u32::from(writes[2].0.is_some())];
-        enqueue_pane(command, words, reads, writes, Some(r.layer - 1), Some(prepass))
+        enqueue_pane(command, words, reads, writes, Some(r.layer - 1), Some(prepass), r.camera)
     };
     queue_resolve().map_err(|why| failed_pass(why.error))
 }
@@ -3528,7 +3559,7 @@ pub unsafe fn reset_pane_history(command: usize, size: [u32; 2], resources: [usi
         let [a, b] = Surface::make_many(resources);
         let format = DXGI_FORMAT_R32_UINT;
         let writes = [(Some(surface(a, size, format, true)?), format), (Some(surface(b, size, format, true)?), format)];
-        enqueue_pane(command, size, [], writes, None, None)
+        enqueue_pane(command, size, [], writes, None, None, None)
     };
     reset().map_err(|why| {
         failed_pass(why.error);
@@ -4520,11 +4551,11 @@ mod tests {
 void test_guard() {
     counters.Store(0, 0);
     DeviceMemoryBarrier();
-    test_output.Store3(0, asuint(guard_layer(float3(6.25, 3.5, 1.125), 2.0)));
-    test_output.Store3(12, asuint(guard_layer(float3(24.0, 12.0, 6.0), 2.0)));
-    test_output.Store3(24, asuint(guard_layer(float3(96.0, 48.0, 24.0), 2.0)));
-    test_output.Store3(36, asuint(guard_layer(float3(asfloat(0x7fc00000u), -1.0, 2.0), 1.0)));
-    test_output.Store3(48, asuint(guard_layer(float3(asfloat(0x7f800000u), 0.0, 1.0), 1.0)));
+    test_output.Store3(0, asuint(guard_layer(float3(6.25, 3.5, 1.125))));
+    test_output.Store3(12, asuint(guard_layer(float3(24.0, 12.0, 6.0))));
+    test_output.Store3(24, asuint(guard_layer(float3(96.0, 48.0, 24.0))));
+    test_output.Store3(36, asuint(guard_layer(float3(asfloat(0x7fc00000u), -1.0, 2.0))));
+    test_output.Store3(48, asuint(guard_layer(float3(asfloat(0x7f800000u), 0.0, 1.0))));
 }
 "#;
         let override_source = std::env::var_os("LARP_TEST_PANE_RESOLVE")
@@ -4590,7 +4621,7 @@ void test_guard() {
             read.Map(0, None, Some(&mut mapped)).unwrap();
             let result = mapped.cast::<[u32; 16]>().read();
             read.Unmap(0, None);
-            let expected: [f32; 15] = [6.25, 3.5, 1.125, 24., 12., 6., 24., 12., 6., 0., 0., 2., 0., 0., 1.];
+            let expected: [f32; 15] = [6.25, 3.5, 1.125, 24., 12., 6., 48., 24., 12., 0., 0., 2., 0., 0., 1.];
             assert_eq!(result[..15], expected.map(f32::to_bits));
             assert_eq!(result[15], 1);
         }

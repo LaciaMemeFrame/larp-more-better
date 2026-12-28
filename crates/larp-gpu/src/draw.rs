@@ -9002,6 +9002,7 @@ impl State {
         if let Some(stage) = p.stages.first() {
             let program = stage.shader.hash.as_str();
             self.capture_resolve_camera(list, program, crate::rrhit::ResolveDispatch::Direct([x, y, z]));
+            self.capture_glass_surface(program);
             self.capture_frame_constants(program);
             self.capture_own_material(program);
             self.capture_live_ic(program);
@@ -14253,6 +14254,24 @@ impl State {
         }
     }
 
+    fn capture_glass_surface(&self, program: &str) {
+        use crate::{descriptor, rrdecode::frontdoor::glass, rrhit};
+        if program != glass::PREPASS || self.heaps[0] == 0 || !glass::wanted() || !crate::dlss::rr_active() {
+            return;
+        }
+        let heap = descriptor::heap(self.heaps[0] as This);
+        if heap.samplers() {
+            return;
+        }
+        let Some(Root::Table(base)) = self.roots_ref(true).get(glass::SURFACE.0) else { return };
+        let view = rrhit::checked_descriptor_handle(*base, glass::SURFACE.1, heap.start, heap.end())
+            .and_then(|handle| descriptor::view_safe(handle, heap.owns_memory()));
+        let Some(view) = view else { return };
+        if let descriptor::View::Shader(texture, _) = descriptor::host::placed_texture(&view).unwrap_or(view) {
+            glass::note_surface(texture);
+        }
+    }
+
     fn capture_live_ic(&self, program: &str) {
         if program != crate::rt_telemetry_dump::IC_SHADER_HASH
             || self.heaps[0] == 0
@@ -14718,6 +14737,7 @@ impl State {
         list.mark_work();
         if kind == DISPATCH && let Some(stage) = p.stages.first() {
             self.capture_resolve_camera(list, stage.shader.hash.as_str(), crate::rrhit::ResolveDispatch::Indirect { max, counted: count.is_some() });
+            self.capture_glass_surface(stage.shader.hash.as_str());
             self.capture_frame_constants(stage.shader.hash.as_str());
             self.capture_own_material(stage.shader.hash.as_str());
         }

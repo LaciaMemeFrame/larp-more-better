@@ -1051,6 +1051,7 @@ unsafe fn pane_resolve(layer: &Layer, exposure: usize) -> rr::PaneResolve {
         grid: layer.grid,
         reads: [layer.raw, layer.distance, layer.owners, exposure].map(|v| unsafe { resource(v) }),
         writes: [layer.spatial, layer.mirror, current].map(|v| unsafe { resource(v) }),
+        camera: unsafe { camera() },
     }
 }
 

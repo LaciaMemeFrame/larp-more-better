@@ -42,6 +42,8 @@ const GRID_SHIFT_READS: [(usize, &[u8]); 5] = [
     (0x01EE_AA5D, &[0x40, 0x8A, 0x78, 0x28]),
 ];
 const OPAQUE_CULL_REMAP: usize = 0x80;
+const PANE_CULL_REMAPS: [usize; PANES] = [0x90, 0xA0];
+const RATE_ROWS: [usize; 4] = [HALF_RATE_ROWS[0], HALF_RATE_ROWS[1], HALF_RATE_ROWS[2], Q3];
 const NEVER_CULL: [f32; 2] = [-1.0, -0.5];
 const TILE_BUF_A: usize = 0x0876_E640;
 const TILE_VIEW_A: usize = 0x0876_E660;
@@ -349,6 +351,7 @@ pub const PANES: usize = larp_gpu::rrdecode::frontdoor::PANES;
 struct StockPanes {
     base: usize,
     shifts: [[u8; HALF_RATE_ROWS.len()]; PANES],
+    culls: [[[f32; 2]; RATE_ROWS.len()]; PANES],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -462,6 +465,7 @@ unsafe fn stock_panes(base: usize) -> Option<StockPanes> {
     (code && rows).then(|| StockPanes {
         base,
         shifts: PANE_GRID_SHIFTS.map(|shift| HALF_RATE_ROWS.map(|row| unsafe { read(base, row + shift) })),
+        culls: PANE_CULL_REMAPS.map(|remap| RATE_ROWS.map(|row| unsafe { read(base, row + remap) })),
     })
 }
 
@@ -488,6 +492,9 @@ unsafe fn take_pane_rates(base: usize) {
         let full = pane_wants_full_rate(pane);
         for (row, stock) in HALF_RATE_ROWS.into_iter().zip(stock.shifts[pane]) {
             unsafe { write(base, row + shift, if full { 0 } else { stock }) };
+        }
+        for (row, stock) in RATE_ROWS.into_iter().zip(stock.culls[pane]) {
+            unsafe { write(base, row + PANE_CULL_REMAPS[pane], if full { NEVER_CULL } else { stock }) };
         }
         if PANES_FULL_RATE[pane].swap(full, AcqRel) != full {
             tracing::info!(pane = ["glass", "water"][pane], full, "RT Ultra: pane reflection rate taken");
@@ -1754,6 +1761,25 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_at_full_rate_culls_no_ray_in_any_row_and_gets_its_stock_culls_back_when_it_stops() {
+        if in_a_child_of_its_own() {
+            return;
+        }
+        let title = testing::ReflectionTitle::booted(None);
+        ray_reconstruction(true);
+        assert_eq!(title.pane_culls(), testing::STOCK_PANE_CULLS);
+        for full in [[true, false], [false, true], [true, true], [false, false]] {
+            larp_gpu::rrhit::set_glass_cut_enabled(full[0]);
+            larp_gpu::rrhit::set_water_cut_enabled(full[1]);
+            title.recreates();
+            let expected: [[[f32; 2]; 4]; PANES] =
+                std::array::from_fn(|pane| if full[pane] { [NEVER_CULL; 4] } else { testing::STOCK_PANE_CULLS[pane] });
+            assert_eq!(title.pane_culls(), expected, "{full:?}");
+        }
+        ray_reconstruction(false);
+    }
+
+    #[test]
     fn the_opaque_rate_leaves_the_panes_alone() {
         if in_a_child_of_its_own() {
             return;
@@ -2038,6 +2064,10 @@ pub(crate) mod testing {
     }
 
     pub(crate) const STOCK_CULL: [f32; 2] = [0.0, 0.25];
+    pub(crate) const STOCK_PANE_CULLS: [[[f32; 2]; 4]; PANES] = [
+        [[0.0, 0.1], [0.0, 0.2], [0.0, 0.3], [0.0, 0.4]],
+        [[0.5, 0.6], [0.5, 0.7], [0.5, 0.8], [0.5, 0.9]],
+    ];
 
     pub(crate) unsafe fn retail_grid_shifts(base: usize) {
         unsafe {
@@ -2093,6 +2123,11 @@ pub(crate) mod testing {
                     write(mock.base, row + OPAQUE_CULL_REMAP, STOCK_CULL);
                 }
                 write(mock.base, super::Q3 + OPAQUE_CULL_REMAP, STOCK_CULL);
+                for (remap, culls) in PANE_CULL_REMAPS.into_iter().zip(STOCK_PANE_CULLS) {
+                    for (row, cull) in RATE_ROWS.into_iter().zip(culls) {
+                        write(mock.base, row + remap, cull);
+                    }
+                }
                 write(mock.base, GI_TIER, 2i32);
                 write(mock.base, SR_UPSCALE, 1u8);
                 UPSCALE_OK.store(true, Relaxed);
@@ -2119,6 +2154,10 @@ pub(crate) mod testing {
         pub(crate) fn pane_shifts(&self) -> [[u32; 4]; PANES] {
             let [low, medium, high] = HALF_RATE_ROWS;
             PANE_GRID_SHIFTS.map(|shift| [low, medium, high, super::Q3].map(|row| unsafe { read(self.mock.base, row + shift) }))
+        }
+
+        pub(crate) fn pane_culls(&self) -> [[[f32; 2]; 4]; PANES] {
+            PANE_CULL_REMAPS.map(|remap| RATE_ROWS.map(|row| unsafe { read(self.mock.base, row + remap) }))
         }
 
         pub(crate) fn tile_lists(&self) -> [[u64; 3]; 4] {

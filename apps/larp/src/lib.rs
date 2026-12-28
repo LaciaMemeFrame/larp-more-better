@@ -26,6 +26,7 @@ mod heap_events;
 mod hooks;
 mod frustum;
 mod host_name;
+mod hud_center;
 #[path = "native/jobpool.rs"]
 mod jobpool;
 #[path = "native/letterbox.rs"]

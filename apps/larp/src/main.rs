@@ -21,6 +21,7 @@ mod heap_events;
 mod hooks;
 mod frustum;
 mod host_name;
+mod hud_center;
 mod hud_virtual;
 mod inspect;
 mod jobpool;

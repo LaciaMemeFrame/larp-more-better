@@ -173,7 +173,7 @@ fn is_native_ultrawide(res: (u32, u32)) -> bool {
 }
 
 fn should_auto_enable_virtual_hud(res: (u32, u32), series_s: bool, hash: &str) -> bool {
-    u64::from(res.0) * 9 < u64::from(res.1) * 16 && !series_s && crate::hud_virtual::supports(hash)
+    u64::from(res.0) * 9 != u64::from(res.1) * 16 && !series_s && crate::hud_virtual::supports(hash)
 }
 
 pub fn run(
@@ -417,6 +417,7 @@ pub fn run(
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
                 crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+                crate::hud_center::install(&hash, image.base(), larp_hle::modules::d3d12x::selected_edges(), res);
                 size
             } else {
                 (3840, 2160)
@@ -1079,14 +1080,13 @@ mod output_tests {
     }
 
     #[test]
-    fn taller_16_10_auto_enables_virtual_hud_on_supported_series_x() {
+    fn outputs_not_16_9_auto_enable_virtual_hud_on_supported_series_x() {
         let retail = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-        for res in [(2560, 1600), (1920, 1200)] {
+        for res in [(2560, 1600), (1920, 1200), (3440, 1440), (5120, 1440)] {
             assert!(should_auto_enable_virtual_hud(res, false, retail), "{res:?}");
             assert!(!should_auto_enable_virtual_hud(res, true, retail), "{res:?}");
             assert!(!should_auto_enable_virtual_hud(res, false, "other"), "{res:?}");
         }
-        assert!(!should_auto_enable_virtual_hud((3440, 1440), false, retail));
         assert!(!should_auto_enable_virtual_hud((2560, 1440), false, retail));
     }
 }

@@ -285,7 +285,6 @@ pub fn run(
     let http_slots = direct_http_slots(&info)?;
     let bink_slots = direct_bink_slots(&info)?;
     let baked_sga = BakedSga::from_imports(&info)?;
-    anyhow::ensure!(!larp_hle::modules::d3d12x::virtual_hud(), "virtual HUD is not supported with baked SGA");
     let baked_sga = baked_sga
         .filter(|_| uses_native_vi_hal && larp_loader::has_nvi_direct_tls_in_pe(&info, &original))
         .context("direct startup requires the full baked SGA and TLS image")?;
@@ -474,6 +473,16 @@ pub fn run(
     });
     if let Some(res) = resolved_res {
         if is_native_ultrawide(res) {
+            if crate::hud_center::wider_than_16_9(res) && !series_s {
+                larp_hle::modules::d3d12x::enable_auto_virtual_hud();
+            }
+            if larp_hle::modules::d3d12x::virtual_hud() {
+                anyhow::ensure!(!series_s, "virtual HUD requires Series X");
+                let stage = larp_hle::modules::d3d12x::selected_virtual_size(res)
+                    .context("HUD dimensions exceed supported texture limits")?;
+                larp_hle::modules::d3d12x::set_active_virtual_size(stage);
+                println!("hud            virtual stage {}x{}", stage.0, stage.1);
+            }
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         }
@@ -528,6 +537,9 @@ pub fn run(
     crate::phone_exposure::install(&rva_hash_hex, image.base());
     crate::frustum::install(&rva_hash_hex, image.base());
     crate::loading_guard::install(image.base());
+    if let Some(res) = larp_core::NATIVE_OUTPUT.get().filter(|_| larp_hle::modules::d3d12x::virtual_hud()) {
+        crate::hud_center::install(&rva_hash_hex, image.base(), larp_hle::modules::d3d12x::selected_edges(), *res);
+    }
     observe_frames(trace_jobs);
     larp_hle::modules::lifecycle::log_at_exit(larp_hle::hal_bridge::log_exit_summary);
     larp_hle::modules::lifecycle::log_at_exit(crate::subrender::log_a2_first_exit_summary);

@@ -41,6 +41,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 mod destinations;
 #[path = "dstorage/inflate_cache.rs"]
 mod inflate_cache;
+#[cfg(windows)]
+#[path = "dstorage/shield.rs"]
+mod shield;
 mod stats;
 #[path = "dstorage/store.rs"]
 mod store;
@@ -849,10 +852,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         let workers = std::env::var("LARP_DSTORAGE_WORKERS").ok();
         let workers = dstorage_workers_for(total_ram_mib(), parallelism, workers.as_deref(), None);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, i))
                     .is_ok()
             })
             .count();
@@ -915,12 +918,31 @@ fn depth_now() -> (usize, usize) {
 
 #[cfg(windows)]
 #[inline(never)]
+fn set_thread_priority(priority: i32) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // SAFETY: `GetCurrentThread()` returns this worker's pseudo-handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+}
+
+#[cfg(windows)]
+#[inline(never)]
 fn set_worker_priority(foreground: bool) {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
-    };
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
     let priority = if foreground { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
-    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    let _ = set_thread_priority(priority);
+}
+
+#[cfg(windows)]
+fn shield_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled(std::env::var("LARP_DSTORAGE_SHIELD").ok().as_deref());
+        tracing::info!(
+            enabled = on,
+            "dstorage: rolling CPU-budget reader shield (LARP_DSTORAGE_SHIELD)"
+        );
+        on
+    })
 }
 
 fn normal_priority(into: Option<&Destination>, class: usize, boost_mips: bool) -> bool {
@@ -930,7 +952,7 @@ fn normal_priority(into: Option<&Destination>, class: usize, boost_mips: bool) -
 
 /// A worker: runs the next read of the most deserving queue.
 #[inline(never)]
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, _reader: usize) {
     let _ = larp_core::thread_policy::apply_ring_e_thread("DirectStorage decompression");
     Scratch::keep_as_worker();
     #[cfg(windows)]
@@ -939,6 +961,8 @@ fn work(scheduler: &'static Scheduler) {
     static MIP_NORMAL_PRIO: OnceLock<bool> = OnceLock::new();
     #[cfg(windows)]
     let mip_normal_prio = default_on(&MIP_NORMAL_PRIO, "LARP_DSTORAGE_MIP_NORMAL_PRIO");
+    #[cfg(windows)]
+    let shield_on = shield_enabled();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -948,7 +972,11 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         #[cfg(windows)]
-        let foreground = normal_priority(job.into.as_ref(), job.class, mip_normal_prio);
+        let shielded = shield_on && shield::eligible(_reader, &job);
+        #[cfg(windows)]
+        let foreground = !shielded && normal_priority(job.into.as_ref(), job.class, mip_normal_prio);
+        #[cfg(windows)]
+        let mut protection = shielded.then(shield::raise);
         BULK_READ.set(job.buffer);
         #[cfg(windows)]
         if foreground {
@@ -970,6 +998,9 @@ fn work(scheduler: &'static Scheduler) {
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+            #[cfg(windows)]
+            let mut lanes = shield::lock(&scheduler.lanes, &mut protection);
+            #[cfg(not(windows))]
             let mut lanes = scheduler.lock();
             lanes.release_staging(&mut job);
             if std::mem::take(&mut lanes.starved) {
@@ -995,12 +1026,39 @@ fn work(scheduler: &'static Scheduler) {
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
-        lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
+        // Diagnostics takes a second mutex in stats::status_written.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        drop(protection.take());
+        #[cfg(windows)]
+        {
+            let mut finished = shield::lock(&scheduler.lanes, &mut protection);
+            finished.finish(&job, result.map(drop));
+            if std::mem::take(&mut finished.starved) {
+                scheduler.work.notify_all();
+            }
+            scheduler.finished.notify_all();
+            if let Some(guard) = protection {
+                drop(finished);
+                drop(guard);
+                set_worker_priority(false);
+                lanes = scheduler.lock();
+            } else if shielded {
+                drop(finished);
+                set_worker_priority(false);
+                lanes = scheduler.lock();
+            } else {
+                lanes = finished;
+            }
         }
-        scheduler.finished.notify_all();
+        #[cfg(not(windows))]
+        {
+            lanes = scheduler.lock();
+            lanes.finish(&job, result.map(drop));
+            if std::mem::take(&mut lanes.starved) {
+                scheduler.work.notify_all();
+            }
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -2657,7 +2715,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 }
 
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
-    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), release_decoded_under_pressure)
+    #[cfg(windows)]
+    let read = |buf: &mut [u8], at: u64| shield::file_read(|| file.seek_read(buf, at));
+    #[cfg(not(windows))]
+    let read = |buf: &mut [u8], at: u64| file.seek_read(buf, at);
+    read_exact_with(out, offset, read, release_decoded_under_pressure)
 }
 
 const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;

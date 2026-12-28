@@ -259,6 +259,26 @@ fn observe_frames(trace_jobs: bool) {
     larp_hle::on_frame_present(if trace_jobs { on_present::<true> } else { on_present::<false> });
 }
 
+/// `LARP_TREE_LOD_SCALE` (tree LOD distance relative to the stock title) over the world
+/// `lod_scale`: multiplies the title's tree imposter/SLOD distance settings for trees only.
+/// `None` when the variable is unset or asks for no more than the world scale.
+fn tree_distance_factor() -> Option<f32> {
+    let want = std::env::var("LARP_TREE_LOD_SCALE")
+        .ok()?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 8.0)?;
+    let lod = larp_hle::settings::lmb_config::active_path()
+        .and_then(|p| larp_hle::settings::lmb_config::LmbDocument::load_file(&p).ok())
+        .and_then(|d| d.get_str("graphics", "lod_scale"))
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 8.0)
+        .unwrap_or(1.0);
+    let factor = (want / lod).clamp(1.0, 16.0);
+    (factor > 1.0).then_some(factor)
+}
+
 pub fn run(
     exe: &Path,
     stream_budget: Option<u64>,
@@ -337,7 +357,14 @@ pub fn run(
     validate_direct_header(&image)?;
     // SAFETY: The direct image is validated and no title threads have started.
     unsafe { gi_probe_latch::install(&image, &rva_hash_hex) };
+    let tree_scale = tree_distance_factor();
+    if let Some(scale) = tree_scale {
+        crate::tree_crossfade::set_scale(scale);
+    }
     crate::tree_crossfade::install(&rva_hash_hex, image.base());
+    if tree_scale.is_some() {
+        unsafe { crate::tree_quality::unclamp_imposter_distance(image.base())? };
+    }
     larp_hle::settings::set_tree_quality_hook(unsafe { crate::tree_quality::install(&rva_hash_hex, &image)? });
     let v2 = baked_v2::Boot::detect(&image)?.context("direct startup requires the .nvbc boot cells and HAL v2")?;
     // The title's watchdog is fed while a draw or dispatch waits for its

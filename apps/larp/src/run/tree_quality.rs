@@ -354,6 +354,23 @@ unsafe fn install_at(base: usize) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// The title caps `imposter.trees.imposterDistScale` at `1.0` before using it
+/// (`vminss xmm0, xmm0, [rip+...]` at title+0x1a7a01). Two `v_nop`s lift the cap so a
+/// tree-only scale above 1.0 from `LARP_TREE_LOD_SCALE` reaches the flat tree model distance.
+const IMPOSTER_CAP_AT: usize = 0x001a_7a01;
+const IMPOSTER_CAP_STOCK: [u8; 8] = [0xc5, 0xfa, 0x5d, 0x05, 0xcf, 0xf4, 0xe1, 0x05];
+const IMPOSTER_CAP_FIXED: [u8; 8] = [0x7e, 0x00, 0x00, 0x00, 0x7e, 0x00, 0x00, 0x00];
+
+pub(crate) unsafe fn unclamp_imposter_distance(base: usize) -> anyhow::Result<bool> {
+    if unsafe { !matches(base + IMPOSTER_CAP_AT, &IMPOSTER_CAP_STOCK) } {
+        tracing::warn!("trees: imposter distance cap is not at title+{IMPOSTER_CAP_AT:#x} in this build; left as it is");
+        return Ok(false);
+    }
+    unsafe { larp_loader::patch(base + IMPOSTER_CAP_AT, &IMPOSTER_CAP_STOCK, &IMPOSTER_CAP_FIXED)? };
+    tracing::info!("trees: imposter distance cap 1.0 lifted for the tree-only scale");
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -350,6 +350,7 @@ unsafe fn install_at(base: usize) -> anyhow::Result<bool> {
         }
     }
     BASE.store(base, Ordering::Release);
+    tracing::info!("trees: tree v10 LOD hooks installed (tree_quality/imposter_quality above retail unlocked)");
     Ok(true)
 }
 

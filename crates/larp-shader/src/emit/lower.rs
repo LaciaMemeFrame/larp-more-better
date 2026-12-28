@@ -22692,7 +22692,12 @@ impl<'a> Lower<'a> {
                 self.pc_checked_store(h, logical, bias, length, &vals, guard);
             } else {
                 let Some(Operand::Vector { reg, .. }) = *data else { return Err("a buffer result"); };
-                for (k, value) in self.pc_checked_dwords(b, src, h, logical, bias, length, count, guard, uav).into_iter().enumerate() {
+                let mut values = self.pc_checked_dwords(b, src, h, logical, bias, length, count, guard, uav);
+                if let Some(leaf) = self.sun_leaf_anchor(inst) {
+                    let record = self.s.m.bin(self.cur, Bin::Add, logical, bias);
+                    values[0] = self.sun_leaf_kinds(&leaf, h, record, values[0], guard)?;
+                }
+                for (k, value) in values.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + k as u8), value, guard);
                 }
             }

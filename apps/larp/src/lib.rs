@@ -72,6 +72,8 @@ mod weather;
 #[path = "native/worker_poll.rs"]
 mod worker_poll;
 mod xbox_rip;
+#[path = "hooks/stream_speed.rs"]
+mod stream_speed;
 
 /// The process's global allocator: mimalloc v3 (bundled by `mimalloc`, no
 /// CRT `malloc` override) so multi-threaded translation and recording avoid

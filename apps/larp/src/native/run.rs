@@ -540,6 +540,7 @@ pub fn run(
     if let Some(res) = larp_core::NATIVE_OUTPUT.get().filter(|_| larp_hle::modules::d3d12x::virtual_hud()) {
         crate::hud_center::install(&rva_hash_hex, image.base(), larp_hle::modules::d3d12x::selected_edges(), *res);
     }
+    crate::stream_speed::install(&rva_hash_hex, image.base());
     observe_frames(trace_jobs);
     larp_hle::modules::lifecycle::log_at_exit(larp_hle::hal_bridge::log_exit_summary);
     larp_hle::modules::lifecycle::log_at_exit(crate::subrender::log_a2_first_exit_summary);

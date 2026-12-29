@@ -359,7 +359,8 @@ unsafe fn install_at(base: usize) -> anyhow::Result<bool> {
 /// tree-only scale above 1.0 from `LARP_TREE_LOD_SCALE` reaches the flat tree model distance.
 const IMPOSTER_CAP_AT: usize = 0x001a_7a01;
 const IMPOSTER_CAP_STOCK: [u8; 8] = [0xc5, 0xfa, 0x5d, 0x05, 0xcf, 0xf4, 0xe1, 0x05];
-const IMPOSTER_CAP_FIXED: [u8; 8] = [0x7e, 0x00, 0x00, 0x00, 0x7e, 0x00, 0x00, 0x00];
+// `v_nop` is the word 0x7e00_0000, stored little-endian (00 00 00 7e).
+const IMPOSTER_CAP_FIXED: [u8; 8] = [0x00, 0x00, 0x00, 0x7e, 0x00, 0x00, 0x00, 0x7e];
 
 pub(crate) unsafe fn unclamp_imposter_distance(base: usize) -> anyhow::Result<bool> {
     if unsafe { !matches(base + IMPOSTER_CAP_AT, &IMPOSTER_CAP_STOCK) } {
